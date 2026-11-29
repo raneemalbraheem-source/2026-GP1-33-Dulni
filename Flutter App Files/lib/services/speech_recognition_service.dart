@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:azure_speech_services/azure_speech_services.dart';
 import 'package:flutter/foundation.dart';
 
+import 'azure_recognition_session.dart';
 import 'voice_backend_service.dart';
 
 typedef SpeechTextCallback = void Function(String text);
@@ -16,7 +17,7 @@ class SpeechRecognitionService {
   static final SpeechRecognitionService instance =
       SpeechRecognitionService._();
 
-  AzureSpeechToText? _azure;
+  AzureRecognitionSession? _azure;
   StreamSubscription<TranscriptionState>? _subscription;
 
   bool _isStarting = false;
@@ -29,7 +30,7 @@ class SpeechRecognitionService {
   String? get arabicLocaleId => _arabicLocaleId;
   String? get englishLocaleId => _englishLocaleId;
 
-  bool get isListening => _azure?.isListening ?? false;
+  bool get isListening => _azure?.isListening() ?? false;
 
   SpeechStatusCallback? _onStatus;
   SpeechErrorCallback? _onError;
@@ -37,6 +38,8 @@ class SpeechRecognitionService {
 
   int _lastFinalizedCount = 0;
   String? _lastError;
+  String? _latestPartialText;
+  bool _useLastPartialOnStop = false;
 
   String? _cachedToken;
   String? _cachedRegion;
@@ -44,9 +47,12 @@ class SpeechRecognitionService {
 
   final List<String> _pendingFinalResults = [];
   Timer? _finalResultTimer;
+  Timer? _partialResultTimer;
 
   static const Duration _finalResultDelay =
       Duration(milliseconds: 1600);
+  static const Duration _partialResultDelay =
+      Duration(milliseconds: 1200);
 
   Future<bool> initialize({
     SpeechStatusCallback? onStatus,
@@ -116,6 +122,8 @@ class SpeechRecognitionService {
     _activeResultCallback = onResult;
     _lastFinalizedCount = 0;
     _lastError = null;
+    _latestPartialText = null;
+    _useLastPartialOnStop = useLastPartialOnStop;
     _clearPendingResults();
 
     try {
@@ -128,20 +136,14 @@ class SpeechRecognitionService {
         token: credentials['token']!,
       );
 
-      final sttConfig = SpeechToTextConfig(
-        languages: [language],
-        languageIdMode: LanguageIdMode.atStart,
-        textClearTimeout: const Duration(seconds: 15),
-      );
-
-      final azure = AzureSpeechToText(
+      final azure = AzureRecognitionSession(
         config: config,
-        sttConfig: sttConfig,
+        locale: language,
       );
 
       _azure = azure;
 
-      _subscription = azure.stream.listen(
+      _subscription = azure.transcription.stream.listen(
       _handleTranscriptionState,
       onError: (error, stackTrace) {
         debugPrint('Azure STT stream error: $error');
@@ -158,9 +160,9 @@ class SpeechRecognitionService {
       },
     );
 
-      await azure.start();
+      await azure.startListening();
 
-      if (!azure.isListening) {
+      if (!azure.isListening()) {
         await _disposeAzure();
         return false;
       }
@@ -190,6 +192,24 @@ class SpeechRecognitionService {
     }
 
     final finalized = state.finalizedText;
+    final partial = state.intermediateText.trim();
+
+    if (partial.isNotEmpty && partial != _latestPartialText) {
+      _latestPartialText = partial;
+      debugPrint('Azure STT PARTIAL: "$partial"');
+      _partialResultTimer?.cancel();
+      _partialResultTimer = Timer(_partialResultDelay, () {
+        if (_latestPartialText == partial && _pendingFinalResults.isEmpty) {
+          _deliverPartialResult(partial);
+        }
+      });
+    }
+
+    if (finalized.isNotEmpty) {
+      _partialResultTimer?.cancel();
+      _partialResultTimer = null;
+      _latestPartialText = null;
+    }
 
     // Azure may clear finalizedText when a new hypothesis arrives.
     if (finalized.length < _lastFinalizedCount) {
@@ -244,6 +264,19 @@ class SpeechRecognitionService {
     _activeResultCallback?.call(combinedText);
   }
 
+  void _deliverPartialResult(String text) {
+    final partial = text.trim();
+    if (partial.isEmpty) return;
+
+    _partialResultTimer?.cancel();
+    _partialResultTimer = null;
+    _latestPartialText = null;
+    _clearPendingResults();
+
+    debugPrint('Azure STT PARTIAL FALLBACK: "$partial"');
+    _activeResultCallback?.call(partial);
+  }
+
   void _clearPendingResults() {
     _finalResultTimer?.cancel();
     _finalResultTimer = null;
@@ -251,6 +284,13 @@ class SpeechRecognitionService {
   }
 
   Future<void> stopListening() async {
+    final partial = _latestPartialText;
+    if (_useLastPartialOnStop &&
+        _pendingFinalResults.isEmpty &&
+        partial != null &&
+        partial.trim().isNotEmpty) {
+      _deliverPartialResult(partial);
+    }
     await _disposeAzure(flushPendingResults: true);
     _onStatus?.call('notListening');
   }
@@ -295,6 +335,10 @@ Future<void> _performDispose({
   _azure = null;
   _activeResultCallback = null;
   _lastFinalizedCount = 0;
+  _partialResultTimer?.cancel();
+  _partialResultTimer = null;
+  _latestPartialText = null;
+  _useLastPartialOnStop = false;
 
   try {
     await subscription?.cancel();
@@ -304,13 +348,6 @@ Future<void> _performDispose({
   }
 
   if (azure != null) {
-    try {
-      await azure.stop();
-    } catch (error, stackTrace) {
-      debugPrint('Azure STT stop error: $error');
-      debugPrintStack(stackTrace: stackTrace);
-    }
-
     try {
       await azure.dispose();
     } catch (error, stackTrace) {

@@ -1,5 +1,10 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
 
+import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+
+import '../services/voice_feedback_service.dart';
 import '../services/voice_preferences_service.dart';
 
 class VoicePreferencesPage extends StatefulWidget {
@@ -10,19 +15,75 @@ class VoicePreferencesPage extends StatefulWidget {
 }
 
 class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
+  static const _introduction =
+      'أنت الآن في صفحة تفضيلات الصوت. يمكنك اختيار الصوت وسرعة الكلام، '
+      'ثم الضغط على حفظ التغييرات.';
   final VoicePreferencesService _preferencesService =
       VoicePreferencesService();
+  final VoiceFeedbackService _voiceService = VoiceFeedbackService.instance;
 
-  String _voicePersona = 'default';
+  String _voicePersona = 'sara';
   double _speechRate = 1.0;
   bool _loading = true;
   bool _saving = false;
   bool _loadFailed = false;
+  bool _introSuperseded = false;
+  FlutterTts? _deviceVoice;
 
   @override
   void initState() {
     super.initState();
     _loadPreferences();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_announceEntry());
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_endDeviceIntroduction());
+    unawaited(_voiceService.stop());
+    super.dispose();
+  }
+
+  bool get _canAnnounceEntry =>
+      mounted && !_introSuperseded && ModalRoute.of(context)?.isCurrent == true;
+
+  Future<void> _announceEntry() async {
+    if (!_canAnnounceEntry) return;
+    if (MediaQuery.accessibleNavigationOf(context)) {
+      await SemanticsService.sendAnnouncement(
+        View.of(context), _introduction, TextDirection.rtl,
+      );
+      return;
+    }
+    try {
+      await _voiceService.speak(_introduction);
+    } catch (error) {
+      debugPrint('Voice Preferences introduction failed: $error');
+      if (!_canAnnounceEntry) return;
+      // The page name is still useful when the online voice is unavailable.
+      try {
+        final tts = _deviceVoice = FlutterTts();
+        if (await tts.setLanguage('ar') == 1 && _canAnnounceEntry) {
+          await tts.speak(_introduction);
+        }
+      } catch (error) {
+        debugPrint('Device voice introduction failed: $error');
+      }
+    }
+  }
+
+  Future<void> _endDeviceIntroduction() async {
+    _introSuperseded = true;
+    final tts = _deviceVoice;
+    _deviceVoice = null;
+    if (tts == null) return;
+    try {
+      await tts.stop();
+    } catch (error) {
+      debugPrint('Could not stop the device voice: $error');
+    }
   }
 
   Future<void> _loadPreferences() async {
@@ -39,36 +100,75 @@ class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
         _speechRate = preferences.speechRate;
         _loading = false;
       });
-    } catch (_) {
+      await _voiceService.applyPreferences(
+        voicePersona: _voicePersona,
+        speechRate: _speechRate,
+      );
+    } catch (error) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _loadFailed = true;
       });
+      debugPrint('Could not load voice preferences: $error');
+    }
+  }
+
+  Future<void> _speak(String message) async {
+    try {
+      await _voiceService.speak(message);
+    } catch (error) {
+      debugPrint('Voice preferences guidance failed: $error');
+    }
+  }
+
+  Future<void> _previewSelectedVoice(String persona) async {
+    await _endDeviceIntroduction();
+    if (!mounted) return;
+    try {
+      await _voiceService.speak(
+        'مرحبًا، هذا مثال صوتي لمعاينة الصوت المحدد.',
+        voicePersona: persona,
+        speechRate: _speechRate,
+      );
+    } catch (error) {
+      debugPrint('Selected voice preview failed: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تعذر تشغيل معاينة الصوت.')),
+      );
     }
   }
 
   Future<void> _savePreferences() async {
     setState(() => _saving = true);
+    await _endDeviceIntroduction();
+    if (!mounted) return;
 
     try {
-      await _preferencesService.save(
-        VoicePreferences(
-          voicePersona: _voicePersona,
-          speechRate: _speechRate,
-        ),
+      final preferences = VoicePreferences(
+        voicePersona: _voicePersona,
+        speechRate: _speechRate,
+      );
+      await _preferencesService.save(preferences);
+      await _voiceService.applyPreferences(
+        voicePersona: _voicePersona,
+        speechRate: _speechRate,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('تم حفظ تفضيلات الصوت.')),
+        const SnackBar(content: Text('تم حفظ التغييرات.')),
       );
-    } catch (_) {
+      await _speak('تم حفظ التغييرات وتطبيق الصوت وسرعة الكلام المحددين.');
+    } catch (error) {
       if (!mounted) return;
+      debugPrint('Could not save voice preferences: $error');
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('تعذّر حفظ التفضيلات. تحقق من الاتصال وحاول مرة أخرى.'),
+          content: Text('تعذر حفظ التغييرات. تحقق من الاتصال ثم حاول مرة أخرى.'),
         ),
       );
+      await _speak('تعذر حفظ التغييرات. تحقق من الاتصال ثم حاول مرة أخرى.');
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -99,7 +199,7 @@ class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             const Text(
-                              'تعذّر تحميل تفضيلات الصوت.',
+                              'تعذر تحميل تفضيلات الصوت.',
                               textAlign: TextAlign.center,
                             ),
                             const SizedBox(height: 12),
@@ -117,34 +217,31 @@ class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
                         padding: const EdgeInsets.all(24),
                         children: [
                           Text(
-                            'اختر الصوت وسرعة التحدث التي تناسبك.',
+                            'اختاري الصوت وسرعة الكلام المناسبة لك.',
                             style: theme.textTheme.bodyLarge,
                           ),
                           const SizedBox(height: 24),
                           DropdownButtonFormField<String>(
                             initialValue: _voicePersona,
                             decoration: const InputDecoration(
-                              labelText: 'الصوت المفضّل',
+                              labelText: 'الصوت',
                               prefixIcon: Icon(Icons.record_voice_over),
                               border: OutlineInputBorder(),
                             ),
                             items: const [
                               DropdownMenuItem(
-                                value: 'default',
-                                child: Text('الصوت الافتراضي'),
+                                value: 'sara',
+                                child: Text('سارة'),
                               ),
                               DropdownMenuItem(
-                                value: 'male',
-                                child: Text('صوت رجالي'),
-                              ),
-                              DropdownMenuItem(
-                                value: 'female',
-                                child: Text('صوت نسائي'),
+                                value: 'abdulaziz',
+                                child: Text('عبدالعزيز'),
                               ),
                             ],
                             onChanged: (value) {
                               if (value != null) {
                                 setState(() => _voicePersona = value);
+                                unawaited(_previewSelectedVoice(value));
                               }
                             },
                           ),
@@ -153,7 +250,7 @@ class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  'سرعة التحدث',
+                                  'سرعة الكلام',
                                   style: theme.textTheme.titleMedium,
                                 ),
                               ),
@@ -171,10 +268,7 @@ class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
                           ),
                           const Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text('أبطأ'),
-                              Text('أسرع'),
-                            ],
+                            children: [Text('بطيئة'), Text('سريعة')],
                           ),
                           const SizedBox(height: 32),
                           FilledButton.icon(
@@ -188,7 +282,7 @@ class _VoicePreferencesPageState extends State<VoicePreferencesPage> {
                                     ),
                                   )
                                 : const Icon(Icons.save_outlined),
-                            label: const Text('حفظ التفضيلات'),
+                            label: const Text('حفظ التغييرات'),
                           ),
                         ],
                       ),

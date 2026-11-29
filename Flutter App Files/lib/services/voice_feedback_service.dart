@@ -5,6 +5,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 
 import 'voice_backend_service.dart';
+import 'voice_preferences_service.dart';
 
 class VoiceFeedbackService {
   VoiceFeedbackService._();
@@ -17,10 +18,13 @@ class VoiceFeedbackService {
   StreamSubscription<void>? _completionSubscription;
 
   bool _initialized = false;
+  Future<void>? _initializing;
   bool _isSpeaking = false;
   bool _disposed = false;
+  bool _preferencesLoaded = false;
 
   String _voicePersona = 'sara';
+  double _speechRate = 1.0;
 
   int _generationId = 0;
 
@@ -30,10 +34,15 @@ class VoiceFeedbackService {
   bool get isSpeaking => _isSpeaking;
 
   Future<void> initialize({
-    double speechRate = 0.45,
-  }) async {
-    if (_initialized) return;
+    double speechRate = 1.0,
+  }) {
+    if (_initialized) return Future<void>.value();
+    return _initializing ??= _initialize().whenComplete(() {
+      _initializing = null;
+    });
+  }
 
+  Future<void> _initialize() async {
     _disposed = false;
 
     await _player.setReleaseMode(ReleaseMode.stop);
@@ -50,6 +59,20 @@ class VoiceFeedbackService {
       _playbackCompleter = null;
     });
 
+    if (!_preferencesLoaded) {
+      try {
+        final preferences = await VoicePreferencesService().load();
+        if (!_preferencesLoaded) {
+          _voicePersona = preferences.voicePersona;
+          _speechRate = preferences.speechRate;
+        }
+      } catch (error) {
+        // Guest users and offline sessions keep the safe defaults.
+        debugPrint('Voice preferences unavailable; using defaults: $error');
+      } finally {
+        _preferencesLoaded = true;
+      }
+    }
     _initialized = true;
   }
 
@@ -61,25 +84,47 @@ class VoiceFeedbackService {
     _voicePersona = persona;
   }
 
-  Future<void> speak(String message) async {
+  Future<void> applyPreferences({
+    required String voicePersona,
+    required double speechRate,
+  }) async {
+    setVoicePersona(voicePersona);
+    if (speechRate < 0.3 || speechRate > 1.0) {
+      throw ArgumentError.value(speechRate, 'speechRate');
+    }
+    _speechRate = speechRate;
+    _preferencesLoaded = true;
+    if (!_initialized) await initialize();
+  }
+
+  Future<void> speak(
+    String message, {
+    String? voicePersona,
+    double? speechRate,
+  }) async {
     if (message.trim().isEmpty || _disposed) return;
 
-    if (!_initialized) {
-      await initialize();
+    final requestId = ++_generationId;
+    if (!_initialized) await initialize();
+    if (_disposed || requestId != _generationId) return;
+
+    final selectedPersona = voicePersona ?? _voicePersona;
+    final selectedRate = speechRate ?? _speechRate;
+    if (selectedPersona != 'sara' && selectedPersona != 'abdulaziz') {
+      throw ArgumentError.value(selectedPersona, 'voicePersona');
+    }
+    if (selectedRate < 0.3 || selectedRate > 1.0) {
+      throw ArgumentError.value(selectedRate, 'speechRate');
     }
 
-    if (_disposed) return;
-
-    // Invalidate any previous speech request.
-    final requestId = ++_generationId;
-
     await _stopPlaybackOnly();
+    if (_disposed || requestId != _generationId) return;
 
     try {
       final audioBytes =
           await VoiceBackendService.instance.generateSpeech(
         text: message.trim(),
-        voicePersona: _voicePersona,
+        voicePersona: selectedPersona,
       );
 
       // Ignore a response belonging to an old or cancelled request.
@@ -93,6 +138,9 @@ class VoiceFeedbackService {
       _playbackCompleter = completer;
 
       _isSpeaking = true;
+
+      await _player.setPlaybackRate(selectedRate);
+      if (_disposed || requestId != _generationId) return;
 
       await _player.play(
         BytesSource(audioBytes),
