@@ -21,6 +21,14 @@ import 'signup_page.dart';
 import 'favorite_page.dart';
 import 'guest_access_page.dart';
 import '../services/favorite_service.dart';
+import 'dart:math' as math;
+enum _VoiceFlowStep {
+  idle,
+  awaitingStartChoice,
+  awaitingDestination,
+  awaitingDestinationConfirmation,
+  awaitingStartTripConfirmation,
+}
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -41,7 +49,9 @@ class _HomePageState extends State<HomePage> {
   GoogleMapController? _mapController;
   Timer? _searchDebounce;
   StreamSubscription<Position>? _positionSubscription;
-
+bool _fromVoiceSearch = false;
+bool _awaitingDestinationConfirmation = false;
+Map<String, dynamic>? _pendingVoiceDestination;
   bool _locationPermissionGranted = false;
   bool _isSelectingPlace = false;
   bool _isCalculatingRoute = false;
@@ -49,7 +59,10 @@ class _HomePageState extends State<HomePage> {
   bool _isFinishingTrip = false;
   bool _isListening = false;
   bool _searchingForStart = false;
-
+_VoiceFlowStep _voiceFlowStep = _VoiceFlowStep.idle;
+bool _hasSpokenInitialGreeting = false;
+bool _isVoiceFlowRunning = false;
+bool _searchingVoiceStartPlace = false;
   int _searchRequestId = 0;
   List<Map<String, dynamic>> _predictions = [];
   String? _searchMessage;
@@ -69,6 +82,12 @@ class _HomePageState extends State<HomePage> {
   String _routeDurationLabel = '';
   String? _activeSessionId;
 
+bool _voiceGuidanceEnabled = true;
+bool _followUserCamera = true;
+bool _isSpeakingGuidance = false;
+double _currentHeading = 0;
+String _currentInstructionText = '';
+List<dynamic> _turnSteps = [];
   @override
   void initState() {
     super.initState();
@@ -80,10 +99,229 @@ class _HomePageState extends State<HomePage> {
       );
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _requestPermissionsAndLoadLocation();
+      unawaited(_initializeHomeVoiceAndLocation());
     });
   }
+Future<void> _initializeHomeVoiceAndLocation() async {
+    await _requestPermissionsAndLoadLocation();
+    if (!mounted || _hasSpokenInitialGreeting) return;
+    _hasSpokenInitialGreeting = true;
+    await _startHomeVoiceOnboarding();
+  }
 
+  Future<String> _resolveSignedInUserName(User user) async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('User')
+          .doc(user.uid)
+          .get();
+      final fullName = doc.data()?['fullName']?.toString().trim();
+      if (fullName != null && fullName.isNotEmpty) return fullName;
+    } catch (error) {
+      debugPrint('Failed to load user fullName: $error');
+    }
+    return user.displayName?.trim() ?? '';
+  }
+
+  Future<void> _startHomeVoiceOnboarding() async {
+    if (_isVoiceFlowRunning || _isNavigating || !mounted) return;
+    _isVoiceFlowRunning = true;
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user != null) {
+        final name = await _resolveSignedInUserName(user);
+        await _speakGuidance(
+          name.isNotEmpty ? 'أهلاً بعودتك يا $name.' : 'أهلاً بعودتك.',
+          force: true,
+        );
+      } else {
+        await _speakGuidance('أهلاً بك.', force: true);
+      }
+      if (!mounted || _isNavigating) return;
+      await _promptAndListenForStartPoint();
+    } finally {
+      _isVoiceFlowRunning = false;
+    }
+  }
+  Future<void> _promptAndListenForStartPoint() async {
+    if (!mounted || _isNavigating) return;
+    _voiceFlowStep = _VoiceFlowStep.awaitingStartChoice;
+    await _speakGuidance(
+      'ما هي نقطة البداية؟ هل هي موقعك الحالي أم مكان آخر؟',
+      force: true,
+    );
+    if (!mounted || _isNavigating) return;
+    await _listenOnceForCurrentStep();
+  }
+
+  Future<void> _promptAndListenForDestination() async {
+    if (!mounted || _isNavigating) return;
+    _voiceFlowStep = _VoiceFlowStep.awaitingDestination;
+    await _speakGuidance('ما هي وجهة الوصول؟', force: true);
+    if (!mounted || _isNavigating) return;
+    await _listenOnceForCurrentStep();
+  }
+
+  Future<void> _promptAndListenForTripStartConfirmation() async {
+    if (!mounted || _isNavigating) return;
+    _voiceFlowStep = _VoiceFlowStep.awaitingStartTripConfirmation;
+    await _speakGuidance(
+      'تم رسم المسار. المسافة $_routeDistanceLabel والوقت المتوقع $_routeDurationLabel. هل نبدأ الرحلة؟ قل نعم أو لا.',
+      force: true,
+    );
+    if (!mounted || _isNavigating) return;
+    await _listenOnceForCurrentStep();
+  }
+
+  Future<void> _listenOnceForCurrentStep() async {
+    if (!mounted || _isListening) return;
+    final completer = Completer<String>();
+    var completed = false;
+
+    void finishWith(String text) {
+      if (!completed) {
+        completed = true;
+        completer.complete(text.trim());
+      }
+    }
+
+    setState(() => _isListening = true);
+
+    final started = await SpeechRecognitionService.instance.startListening(
+      onResult: (recognizedText) {
+        final trimmed = recognizedText.trim();
+        if (trimmed.isNotEmpty) {
+          finishWith(trimmed);
+        }
+      },
+      onStatus: (status) {
+        if (!mounted) return;
+        final listeningNow = status == 'listening';
+        setState(() => _isListening = listeningNow);
+        if (!listeningNow && !completed) {
+          finishWith('');
+        }
+      },
+      onError: (_) {
+        if (!mounted) {
+          finishWith('');
+          return;
+        }
+        setState(() => _isListening = false);
+        finishWith('');
+      },
+    );
+
+    if (!started) {
+      if (mounted) setState(() => _isListening = false);
+      return;
+    }
+
+    final spokenText = await completer.future.timeout(
+      const Duration(seconds: 8),
+      onTimeout: () => '',
+    );
+
+    if (mounted) {
+      setState(() => _isListening = false);
+    }
+    await SpeechRecognitionService.instance.stopListening();
+
+    if (!mounted || _isNavigating) return;
+    await _handleFlowSpeechInput(spokenText);
+  }
+
+  Future<void> _handleFlowSpeechInput(String spokenText) async {
+    final clean = spokenText.trim();
+    if (clean.isEmpty) {
+      if (_voiceFlowStep == _VoiceFlowStep.awaitingStartChoice) {
+        await _promptAndListenForStartPoint();
+      } else if (_voiceFlowStep == _VoiceFlowStep.awaitingDestination) {
+        await _promptAndListenForDestination();
+      } else if (_voiceFlowStep == _VoiceFlowStep.awaitingStartTripConfirmation) {
+        await _promptAndListenForTripStartConfirmation();
+      }
+      return;
+    }
+
+    if (_voiceFlowStep == _VoiceFlowStep.awaitingStartChoice) {
+      final lower = clean.toLowerCase();
+      final wantsCurrentLocation = lower.contains('موقعي') ||
+          lower.contains('الحالي') ||
+          lower.contains('موقعي الحالي') ||
+          lower.contains('من موقعي') ||
+          lower.contains('الافتراضي') ||
+          lower.contains('الموقع الحالي') ||
+          lower.contains('نفس المكان');
+
+      if (wantsCurrentLocation) {
+        _voiceFlowStep = _VoiceFlowStep.idle;
+        await _useCurrentLocationAsStart();
+        if (!mounted || _isNavigating) return;
+        await _promptAndListenForDestination();
+      } else {
+        _searchingForStart = true;
+        _searchingVoiceStartPlace = true;
+        _startController.value = TextEditingValue(
+          text: clean,
+          selection: TextSelection.collapsed(offset: clean.length),
+        );
+        _onStartSearchChanged(clean);
+        await _speakGuidance(
+          'تم التعرف على نقطة البداية $clean. جاري البحث.',
+          force: true,
+        );
+        await _listenOnceForCurrentStep();
+      }
+      return;
+    }
+
+    if (_voiceFlowStep == _VoiceFlowStep.awaitingDestination) {
+      _voiceFlowStep = _VoiceFlowStep.idle;
+      _searchingForStart = false;
+      _fromVoiceSearch = true;
+      _destinationController.value = TextEditingValue(
+        text: clean,
+        selection: TextSelection.collapsed(offset: clean.length),
+      );
+      _onDestinationSearchChanged(clean);
+      await _speakGuidance(
+        'تم التعرف على الوجهة $clean. جاري البحث.',
+        force: true,
+      );
+      return;
+    }
+
+    if (_voiceFlowStep == _VoiceFlowStep.awaitingStartTripConfirmation) {
+      final lower = clean.toLowerCase();
+      final isYes = lower.contains('نعم') ||
+          lower.contains('ايه') ||
+          lower.contains('ايوه') ||
+          lower.contains('أيوه') ||
+          lower.contains('ابدأ') ||
+          lower.contains('ابدا') ||
+          lower.contains('بدء') ||
+          lower.contains('تمام') ||
+          lower.contains('موافق') ||
+          lower.contains('yes');
+
+      final isNo = lower.contains('لا') ||
+          lower.contains('لأ') ||
+          lower.contains('الغاء') ||
+          lower.contains('إلغاء') ||
+          lower.contains('no');
+
+      if (isYes) {
+        _voiceFlowStep = _VoiceFlowStep.idle;
+        await _startTrip();
+      } else if (isNo) {
+        _voiceFlowStep = _VoiceFlowStep.idle;
+        await _speakGuidance('تم إلغاء بدء الرحلة.', force: true);
+      } else {
+        await _promptAndListenForTripStartConfirmation();
+      }
+    }
+  }
   Future<void> _requestPermissionsAndLoadLocation() async {
     final granted = await PermissionService.requestLocationPermission(context);
     if (!mounted) return;
@@ -182,6 +420,66 @@ class _HomePageState extends State<HomePage> {
     _routeDurationLabel = '';
     _routeStartLocation = null;
   }
+Future<void> _speakGuidance(String message, {bool force = false}) async {
+  if (!_voiceGuidanceEnabled && !force) return;
+  final clean = message.trim();
+  if (clean.isEmpty || !mounted) return;
+
+  setState(() {
+    _currentInstructionText = clean;
+    _isSpeakingGuidance = true;
+  });
+  try {
+    await VoiceFeedbackService.instance.speak(clean);
+  } finally {
+    if (mounted) setState(() => _isSpeakingGuidance = false);
+  }
+}
+
+double _bearingBetween(LatLng from, LatLng to) {
+  final lat1 = from.latitude * math.pi / 180.0;
+  final lat2 = to.latitude * math.pi / 180.0;
+  final dLng = (to.longitude - from.longitude) * math.pi / 180.0;
+  final y = math.sin(dLng) * math.cos(lat2);
+  final x = math.cos(lat1) * math.sin(lat2) -
+      math.sin(lat1) * math.cos(lat2) * math.cos(dLng);
+  return (math.atan2(y, x) * 180.0 / math.pi + 360.0) % 360.0;
+}
+
+List<dynamic> _extractTurns(List<LatLng> points) {
+  if (points.length < 3) return [];
+  final steps = <dynamic>[];
+  for (var i = 1; i < points.length - 1; i++) {
+    final dist = Geolocator.distanceBetween(
+      points[i - 1].latitude,
+      points[i - 1].longitude,
+      points[i].latitude,
+      points[i].longitude,
+    );
+    if (dist < 12) continue;
+
+    final b1 = _bearingBetween(points[i - 1], points[i]);
+    final b2 = _bearingBetween(points[i], points[i + 1]);
+    final angle = ((b2 - b1 + 540.0) % 360.0) - 180.0;
+
+    String? spoken;
+    if (angle >= 30 && angle <= 150) {
+      spoken = 'اتجه يمينًا';
+    } else if (angle <= -30 && angle >= -150) {
+      spoken = 'اتجه يسارًا';
+    }
+
+    if (spoken != null) {
+      steps.add({
+        'point': points[i],
+        'spoken': spoken,
+        'warned': false,
+        'done': false,
+      });
+    }
+  }
+  return steps;
+}
 
   void _onStartSearchChanged(String value) {
     if (_isNavigating) return;
@@ -238,14 +536,23 @@ class _HomePageState extends State<HomePage> {
     required int requestId,
   }) async {
     try {
-      final uri = Uri.https('api.geoapify.com', '/v1/geocode/autocomplete', {
-        'text': query,
-        'lang': 'ar',
-        'filter': 'countrycode:sa',
-        'format': 'geojson',
-        'limit': '8',
-        'apiKey': _geoapifyApiKey.trim(),
-      });
+   final anchor = _selectedStartLocation;
+  final queryParams = <String, String>{
+    'text': query,
+    'lang': 'ar',
+    'filter': 'countrycode:sa',
+    'format': 'geojson',
+    'limit': '8',
+    'apiKey': _geoapifyApiKey.trim(),
+  };
+  if (anchor != null) {
+    queryParams['bias'] = 'proximity:${anchor.longitude},${anchor.latitude}';
+  }
+  final uri = Uri.https(
+    'api.geoapify.com',
+    '/v1/geocode/autocomplete',
+    queryParams,
+  );
 
       final response = await http.get(uri);
       final decoded = jsonDecode(response.body);
@@ -284,7 +591,52 @@ class _HomePageState extends State<HomePage> {
           results.add(properties);
         }
       }
+if (_selectedStartLocation != null && results.isNotEmpty) {
+      results.sort((a, b) {
+        final distA = Geolocator.distanceBetween(
+          _selectedStartLocation!.latitude,
+          _selectedStartLocation!.longitude,
+          (a['lat'] as num).toDouble(),
+          (a['lon'] as num).toDouble(),
+        );
+        final distB = Geolocator.distanceBetween(
+          _selectedStartLocation!.latitude,
+          _selectedStartLocation!.longitude,
+          (b['lat'] as num).toDouble(),
+          (b['lon'] as num).toDouble(),
+        );
+        return distA.compareTo(distB);
+      });
+    }
+    if (_fromVoiceSearch && !isStart && results.isNotEmpty) {
+      _fromVoiceSearch = false;
+      final nearest = results.first;
+      final chosenName = _placeName(nearest);
+      _pendingVoiceDestination = nearest;
+      _awaitingDestinationConfirmation = true;
 
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await VoiceFeedbackService.instance.speak(
+          'أقرب نتيجة هي $chosenName. هل هذه الوجهة؟ قل نعم أو لا.',
+        );
+        if (!mounted || !_awaitingDestinationConfirmation) return;
+        setState(() => _isListening = true);
+        await SpeechRecognitionService.instance.startListening(
+          onResult: (replyText) {
+            _handleVoiceConfirmationReply(replyText);
+          },
+          onStatus: (status) {
+            if (!mounted) return;
+            setState(() => _isListening = status == 'listening');
+          },
+          onError: (_) {
+            if (!mounted) return;
+            setState(() => _isListening = false);
+          },
+        );
+      });
+    }
       setState(() {
         _predictions = results;
         _searchMessage = results.isEmpty
@@ -488,6 +840,9 @@ class _HomePageState extends State<HomePage> {
       }
 
       final distanceMeters = _calculatePolylineDistance(points);
+      _turnSteps = _extractTurns(points);
+_currentInstructionText = 'تم رسم المسار. اضغط بدء الرحلة للتوجيه الصوتي.';
+
       // ORSService currently exposes route coordinates only. Estimate walking time
       // from the returned route length at 1.2 m/s until the service returns metadata.
       final estimatedMinutes = (distanceMeters / 1.2 / 60).ceil();
@@ -656,7 +1011,12 @@ class _HomePageState extends State<HomePage> {
         _activeSessionId = session.id;
         _isNavigating = true;
         _isFinishingTrip = false;
+        _followUserCamera = true;
       });
+      final firstSpoken = _turnSteps.isNotEmpty
+    ? 'بدأت الرحلة. التوجيه التالي: ${_turnSteps.first['spoken']}.'
+    : 'بدأت الرحلة. سر للأمام واتبع المسار.';
+unawaited(_speakGuidance(firstSpoken));
       _startLocationTracking();
       _showMessage('بدأت الرحلة. انتبه للتوجيهات واتبع المسار المعروض.');
     } catch (error) {
@@ -696,6 +1056,45 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     final current = LatLng(position.latitude, position.longitude);
     setState(() => _currentLocation = current);
+    if (position.heading >= 0 && position.heading <= 360) {
+  _currentHeading = position.heading;
+}
+if (_isNavigating && _followUserCamera && _mapController != null) {
+  unawaited(
+    _mapController!.animateCamera(
+      CameraUpdate.newCameraPosition(
+        CameraPosition(
+          target: current,
+          zoom: 18,
+          bearing: _currentHeading,
+          tilt: 40,
+        ),
+      ),
+    ),
+  );
+}
+if (_isNavigating && !_isFinishingTrip && !_isSpeakingGuidance) {
+  for (final step in _turnSteps) {
+    final pt = step['point'] as LatLng;
+    final d = Geolocator.distanceBetween(
+      current.latitude,
+      current.longitude,
+      pt.latitude,
+      pt.longitude,
+    );
+    if (step['warned'] == false && d > 15 && d <= 40) {
+      step['warned'] = true;
+      unawaited(_speakGuidance('بعد ${d.round()} متر ${step['spoken']}'));
+      break;
+    }
+    if (step['done'] == false && d <= 15) {
+      step['done'] = true;
+      step['warned'] = true;
+      unawaited(_speakGuidance('الآن ${step['spoken']}'));
+      break;
+    }
+  }
+}
 
     if (_isNavigating && !_isFinishingTrip && _selectedDestination != null) {
       final distanceToDestination = Geolocator.distanceBetween(
@@ -782,7 +1181,7 @@ class _HomePageState extends State<HomePage> {
             text: text,
             selection: TextSelection.collapsed(offset: text.length),
           );
-
+_fromVoiceSearch = true;
           // Reuse the existing Geoapify search.
           _onDestinationSearchChanged(text);
 
@@ -837,7 +1236,60 @@ class _HomePageState extends State<HomePage> {
       _showMessage('تعذر تشغيل البحث الصوتي. حاول مرة أخرى.', isError: true);
     }
   }
+void _handleVoiceConfirmationReply(String rawReply) {
+    if (!_awaitingDestinationConfirmation || _pendingVoiceDestination == null) {
+      return;
+    }
 
+    final reply = rawReply.trim().toLowerCase();
+    final isYes = reply.contains('نعم') ||
+        reply.contains('ايه') ||
+        reply.contains('ايوه') ||
+        reply.contains('أيوه') ||
+        reply.contains('صح') ||
+        reply.contains('تمام') ||
+        reply.contains('موافق') ||
+        reply.contains('yes');
+
+    final isNo = reply.contains('لا') ||
+        reply.contains('لأ') ||
+        reply.contains('مو') ||
+        reply.contains('غلط') ||
+        reply.contains('no');
+
+    final candidate = _pendingVoiceDestination!;
+    _awaitingDestinationConfirmation = false;
+    _pendingVoiceDestination = null;
+
+    if (isYes) {
+      _selectPrediction(candidate);
+      unawaited(
+        VoiceFeedbackService.instance.speak('تم اختيار الوجهة.'),
+      );
+    } else if (isNo) {
+      setState(() {
+        _selectedDestination = null;
+        _destinationController.clear();
+        _predictions = [];
+      });
+      unawaited(
+        VoiceFeedbackService.instance.speak('اذكر الوجهة مجدداً.'),
+      );
+      Future.delayed(const Duration(milliseconds: 1100), () {
+        if (mounted) {
+          unawaited(_startVoiceDestinationSearch());
+        }
+      });
+    } else {
+      _pendingVoiceDestination = candidate;
+      _awaitingDestinationConfirmation = true;
+      unawaited(
+        VoiceFeedbackService.instance.speak(
+          'لم أفهم بوضوح. هل هذه الوجهة؟ قل نعم أو لا.',
+        ),
+      );
+    }
+  }
   String _geoapifyErrorMessage(int statusCode, Map<String, dynamic> data) {
     if (statusCode == 401 || statusCode == 403) {
       return 'مفتاح خدمة البحث غير صالح أو لا يسمح بهذا الطلب.';
@@ -970,10 +1422,33 @@ Future<void> _saveFavoriteLocation() async {
               ),
               markers: _markers,
               polylines: _polylines,
+              onCameraMoveStarted: () {
+  if (_isNavigating && _followUserCamera) {
+    setState(() => _followUserCamera = false);
+  }
+},
               onLongPress: _chooseStartOnMap,
               compassEnabled: true,
               mapToolbarEnabled: false,
             ),
+            if (_isNavigating && _currentInstructionText.isNotEmpty)
+  Positioned(
+    top: 135,
+    left: 12,
+    right: 12,
+    child: Material(
+      elevation: 4,
+      borderRadius: BorderRadius.circular(10),
+      color: const Color(0xFF155EEF),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Text(
+          _currentInstructionText,
+          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+        ),
+      ),
+    ),
+  ),
             Positioned(
               top: 12,
               left: 12,
