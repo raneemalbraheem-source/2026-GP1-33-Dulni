@@ -3,7 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 
 class VoicePreferences {
   const VoicePreferences({
-    this.voicePersona = 'default',
+    this.voicePersona = 'sara',
     this.speechRate = 1.0,
   });
 
@@ -11,14 +11,15 @@ class VoicePreferences {
   final double speechRate;
 
   factory VoicePreferences.fromMap(Map<String, dynamic> data) {
-    const supportedPersonas = {'default', 'male', 'female'};
     final persona = data['voicePersona'];
     final rate = data['speechRate'];
 
+    final selectedPersona = persona == 'abdulaziz' || persona == 'male'
+        ? 'abdulaziz'
+        : 'sara';
+
     return VoicePreferences(
-      voicePersona: persona is String && supportedPersonas.contains(persona)
-          ? persona
-          : 'default',
+      voicePersona: selectedPersona,
       speechRate: rate is num && rate > 0 && rate <= 1
           ? rate.toDouble()
           : 1.0,
@@ -55,7 +56,7 @@ class VoicePreferencesService {
       throw StateError('يجب تسجيل الدخول لحفظ تفضيلات الصوت.');
     }
 
-    const supportedPersonas = {'default', 'male', 'female'};
+    const supportedPersonas = {'sara', 'abdulaziz'};
     if (!supportedPersonas.contains(preferences.voicePersona)) {
       throw ArgumentError.value(
         preferences.voicePersona,

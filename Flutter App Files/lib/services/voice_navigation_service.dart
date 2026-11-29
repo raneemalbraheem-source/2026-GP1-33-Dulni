@@ -54,6 +54,8 @@ class VoiceNavigationService {
   Future<void> Function(VoiceNavigationAction action)? _onNavigate;
   Future<void> Function()? _onComplete;
 
+  bool isOnPage(VoiceNavigationPage page) => _currentPage == page;
+
   String get _availablePages {
     final pages = <String>[];
 
@@ -103,6 +105,7 @@ class VoiceNavigationService {
       await _speechService.cancelListening();
 
       await _voiceService.initialize();
+      if (!isOnPage(currentPage)) return false;
 
       final ready = await _speechService.initialize(
         onStatus: _handleSpeechStatus,
@@ -111,6 +114,7 @@ class VoiceNavigationService {
         },
       );
 
+      if (!isOnPage(currentPage)) return false;
       if (!context.mounted || !ready) {
         await stop();
         return false;
@@ -119,6 +123,7 @@ class VoiceNavigationService {
       final hasPermission =
           await PermissionService.requestMicrophonePermission(context);
 
+      if (!isOnPage(currentPage)) return false;
       if (!context.mounted || !hasPermission) {
         await stop();
         return false;
@@ -409,6 +414,7 @@ await _speak(
   }
 
   Future<void> stop() async {
+    _currentPage = null;
     _active = false;
     _busy = true;
     _restartPending = false;
@@ -421,7 +427,6 @@ await _speak(
 
     _busy = false;
     _processing = false;
-    _currentPage = null;
     _onNavigate = null;
     _onComplete = null;
   }
