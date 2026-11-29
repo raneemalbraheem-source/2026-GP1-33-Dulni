@@ -536,7 +536,8 @@ List<dynamic> _extractTurns(List<LatLng> points) {
     required int requestId,
   }) async {
     try {
-   final anchor = _selectedStartLocation;
+   final anchor = _selectedStartLocation ?? _currentLocation;
+print('Anchor: $anchor');
   final queryParams = <String, String>{
     'text': query,
     'lang': 'ar',
