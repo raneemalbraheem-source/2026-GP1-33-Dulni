@@ -4,17 +4,17 @@ import 'package:permission_handler/permission_handler.dart';
 import 'voice_feedback_service.dart';
 
 class PermissionService {
+  
   static Future<bool> requestLocationPermission(
     BuildContext context) async {
   final currentStatus = await Permission.location.status;
-
   if (currentStatus.isGranted) {
     return true;
   }
 
   await VoiceFeedbackService.instance.speak(
-    'يجب منح دُلّني إذن استخدام الموقع لتحديد موقعك الحالي وبدء الملاحة.',
-  );
+ 'يجب منح دُلّني إذن استخدام الموقع لتحديد موقعك الحالي وبدء الملاحة.',
+ );
 
   if (!context.mounted) return false;
 
@@ -33,6 +33,7 @@ class PermissionService {
 
   static Future<bool> requestMicrophonePermission(
     BuildContext context) async {
+
   final currentStatus = await Permission.microphone.status;
 
   if (currentStatus.isGranted) {
@@ -41,7 +42,7 @@ class PermissionService {
 
   await VoiceFeedbackService.instance.speak(
     'يجب منح دُلّني إذن استخدام الميكروفون قبل استخدام التجربة الصوتية.',
-  );
+);
 
   if (!context.mounted) return false;
 
@@ -99,13 +100,19 @@ class PermissionService {
     }
 
     ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(deniedMessage),
-        ),
-      );
+  ..hideCurrentSnackBar()
+  ..showSnackBar(
+    SnackBar(
+      content: Text(deniedMessage),
+    ),
+  );
 
-    return false;
+try {
+  await VoiceFeedbackService.instance.speak(
+    deniedMessage,
+  );
+} catch (_) {}
+
+return false;
   }
 }
