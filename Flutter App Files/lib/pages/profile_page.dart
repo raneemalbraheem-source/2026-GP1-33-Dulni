@@ -5,13 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
 import '../services/auth_service.dart';
+import '../services/arabic_voice_command.dart';
+import '../services/profile_name.dart';
 import '../services/permission_service.dart';
 import '../services/speech_recognition_service.dart';
 import '../services/voice_feedback_service.dart';
 import '../services/voice_navigation_service.dart';
 import '../widgets/app_bottom_navigation.dart';
 import 'home_page.dart';
-import '../services/logout_helper.dart';
 import 'favorite_page.dart';
 import 'voice_preferences_page.dart';
 
@@ -20,7 +21,20 @@ enum _ProfileVoiceMode { manual, commands, name, review, confirmation }
 enum _ProfileVoiceAction { signOut, deleteAccount }
 
 class ProfilePage extends StatefulWidget {
-  const ProfilePage({super.key});
+  const ProfilePage({
+    super.key,
+    this.auth,
+    this.recognition,
+    this.feedback,
+    this.navigation,
+    this.requestMicrophone = PermissionService.requestMicrophonePermission,
+  });
+
+  final AuthService? auth;
+  final SpeechRecognitionService? recognition;
+  final VoiceFeedbackService? feedback;
+  final VoiceNavigationService? navigation;
+  final Future<bool> Function(BuildContext) requestMicrophone;
 
   @override
   State<ProfilePage> createState() => _ProfilePageState();
@@ -29,9 +43,11 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   final _nameFormKey = GlobalKey<FormState>();
   final _nameController = TextEditingController();
-  final _authService = AuthService();
-  final _speechService = SpeechRecognitionService.instance;
-  final _voiceService = VoiceFeedbackService.instance;
+  final _nameFocus = FocusNode();
+  late final _authService = widget.auth ?? AuthService();
+  late final _speechService = widget.recognition ?? SpeechRecognitionService.instance;
+  late final _voiceService = widget.feedback ?? VoiceFeedbackService.instance;
+  late final _navigation = widget.navigation ?? VoiceNavigationService.instance;
 
   bool _loadingProfile = true;
   bool _savingName = false;
@@ -52,10 +68,18 @@ class _ProfilePageState extends State<ProfilePage> {
   Timer? _silenceTimer;
 
   bool get _nameHasChanged => _nameController.text.trim() != _savedName;
+  bool get _canStartGuide =>
+      mounted && ModalRoute.of(context)?.isCurrent == true &&
+      !_openingVoicePreferences && !_nameFocus.hasFocus;
+
+  void _onNameFocusChanged() {
+    if (_nameFocus.hasFocus) unawaited(_switchToManual());
+  }
 
   @override
   void initState() {
     super.initState();
+    _nameFocus.addListener(_onNameFocusChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _loadProfile();
       if (mounted) await _startProfileVoiceGuide();
@@ -66,9 +90,14 @@ class _ProfilePageState extends State<ProfilePage> {
   void dispose() {
     _voiceEnabled = false;
     _silenceTimer?.cancel();
-    unawaited(_speechService.cancelListening());
-    unawaited(_voiceService.stop());
+    if (_navigation.isOnPage(VoiceNavigationPage.profile)) {
+      unawaited(_navigation.stop());
+    } else {
+      unawaited(_speechService.cancelListening());
+      unawaited(_voiceService.stop());
+    }
     _nameController.dispose();
+    _nameFocus.dispose();
     super.dispose();
   }
 
@@ -96,7 +125,7 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _startProfileVoiceGuide() async {
-    if (!mounted || _openingVoicePreferences) return;
+    if (!_canStartGuide) return;
 
     _screenReaderActive =
         MediaQuery.maybeOf(context)?.accessibleNavigation ?? false;
@@ -104,12 +133,12 @@ class _ProfilePageState extends State<ProfilePage> {
 
     try {
       await _voiceService.initialize();
-      if (!mounted || _openingVoicePreferences) return;
+      if (!_canStartGuide) return;
       final ready = await _speechService.initialize(
         onStatus: _handleSpeechStatus,
         onError: (message) => debugPrint('Profile speech error: $message'),
       );
-      if (!mounted || _openingVoicePreferences || !ready) return;
+      if (!_canStartGuide || !ready) return;
 
       setState(() {
         _voiceEnabled = true;
@@ -119,8 +148,6 @@ class _ProfilePageState extends State<ProfilePage> {
 
       await _speakAndResume(
         'أنت الآن في صفحة الملف الشخصي. '
-        'يمكنك تعديل الاسم، تغيير تفضيلات الصوت وسرعة الكلام، '
-        'تسجيل الخروج، أو طلب حذف الحساب. '
         'هل تريد استخدام التجربة الصوتية؟ قل نعم أو لا.',
       );
     } catch (error) {
@@ -146,9 +173,9 @@ class _ProfilePageState extends State<ProfilePage> {
     _voiceRestartPending = false;
     _voiceEnabled = false;
     await _speechService.stopListening();
-    if (!mounted || _openingVoicePreferences) return;
+    if (!mounted || !_canStartGuide) return;
 
-    final started = await VoiceNavigationService.instance.start(
+    final started = await _navigation.start(
       context: context,
       currentPage: VoiceNavigationPage.profile,
       isSignedIn: true,
@@ -160,15 +187,15 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _resumeProfileVoice() async {
-    if (!mounted || _openingVoicePreferences) return;
+    if (!_canStartGuide) return;
     try {
       await _voiceService.initialize();
-      if (!mounted || _openingVoicePreferences) return;
+      if (!_canStartGuide) return;
       final ready = await _speechService.initialize(
         onStatus: _handleSpeechStatus,
         onError: (message) => debugPrint('Profile speech error: $message'),
       );
-      if (!mounted || _openingVoicePreferences || !ready) return;
+      if (!_canStartGuide || !ready) return;
 
       setState(() {
         _voiceEnabled = true;
@@ -184,14 +211,18 @@ class _ProfilePageState extends State<ProfilePage> {
 
   Future<void> _handleVoiceNavigation(VoiceNavigationAction action) async {
     if (!mounted) return;
-
+    final navigator = Navigator.of(context);
     switch (action) {
       case VoiceNavigationAction.home:
-        Navigator.of(context).popUntil((route) => route.isFirst);
+        if (ModalRoute.of(context)?.isFirst == true) {
+          navigator.pushReplacement(MaterialPageRoute<void>(builder: (_) => const HomePage()));
+        } else {
+          navigator.popUntil((route) => route.isFirst);
+        }
         break;
       case VoiceNavigationAction.favorites:
-        Navigator.of(context).popUntil((route) => route.isFirst);
-        Navigator.of(context).push(
+        navigator.popUntil((route) => route.isFirst);
+        navigator.push(
           MaterialPageRoute<void>(builder: (_) => const FavoritePage()),
         );
         break;
@@ -216,7 +247,7 @@ class _ProfilePageState extends State<ProfilePage> {
 
     _voiceRestartPending = false;
     final hasPermission =
-        await PermissionService.requestMicrophonePermission(context);
+        await widget.requestMicrophone(context);
     if (!mounted || !_voiceEnabled || _openingVoicePreferences) return;
     if (!hasPermission) {
       await _switchToManual();
@@ -280,7 +311,7 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _handleVoiceResult(String text) async {
-    if (!mounted || !_voiceEnabled || _voiceProcessing) return;
+    if (!mounted || !_voiceEnabled || _voiceBusy || _voiceProcessing) return;
     _silenceTimer?.cancel();
     _voiceProcessing = true;
     _voiceRestartPending = false;
@@ -310,30 +341,6 @@ class _ProfilePageState extends State<ProfilePage> {
     }
   }
 
-  String _normalizeVoiceText(String text) => text
-      .replaceAll(RegExp(r'[\u064B-\u065F\u0670\u0640]'), '')
-      .replaceAll('أ', 'ا')
-      .replaceAll('إ', 'ا')
-      .replaceAll('آ', 'ا')
-      .replaceAll(RegExp(r'[.,!?؟:;"()\[\]{}]'), '')
-      .trim()
-      .toLowerCase();
-
-  bool _isYes(String command) =>
-      command == 'نعم' ||
-      command == 'اي' ||
-      command == 'ايه' ||
-      command == 'ايوه' ||
-      command == 'اجل' ||
-      command == 'موافق' ||
-      command == 'صح';
-
-  bool _isNo(String command) =>
-      command == 'لا' ||
-      command == 'لالا' ||
-      command == 'الغاء' ||
-      command == 'غير موافق';
-
   bool _isManualCommand(String command) =>
       command.contains('ادخال يدوي') ||
       command.contains('استخدام يدوي') ||
@@ -342,7 +349,7 @@ class _ProfilePageState extends State<ProfilePage> {
       command.contains('الغاء التجربه الصوتيه');
 
   Future<void> _handleVoiceCommand(String text) async {
-    final command = _normalizeVoiceText(text);
+    final command = normalizeVoiceCommand(text);
 
     if (_isManualCommand(command)) {
       await _switchToManual();
@@ -350,10 +357,10 @@ class _ProfilePageState extends State<ProfilePage> {
     }
 
     if (_awaitingVoiceChoice) {
-      if (_isYes(command)) {
+      if (isVoiceYes(command)) {
         _awaitingVoiceChoice = false;
         await _startGeneralVoiceNavigation();
-      } else if (_isNo(command)) {
+      } else if (isVoiceNo(command)) {
         _awaitingVoiceChoice = false;
         await _switchToManual();
       } else {
@@ -372,7 +379,7 @@ class _ProfilePageState extends State<ProfilePage> {
       await _startNameCapture();
     } else if (command.contains('تفضيلات الصوت') ||
         command.contains('تغيير الصوت') ||
-        command.contains('سرعة الكلام')) {
+        command.contains('سرعة الكلام') || command.contains('سرعه الكلام')) {
       await _openVoicePreferences();
     } else if (command.contains('انتقال') || command.contains('صفحه ثانيه')) {
       await _startGeneralVoiceNavigation();
@@ -391,13 +398,14 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _handleNameInput(String text) async {
-    final command = _normalizeVoiceText(text);
+    final command = normalizeVoiceCommand(text);
     if (_isManualCommand(command)) {
       await _switchToManual();
       return;
     }
 
-    _pendingName = text.trim();
+    // Recognition can add sentence punctuation after a dictated name.
+    _pendingName = text.trim().replaceFirst(RegExp(r'[.،,؟?!]+$'), '').trim();
     final error = _validateName(_pendingName);
     if (error != null) {
       await _speakAndResume('$error قل الاسم مرة أخرى، أو قل إدخال يدوي.');
@@ -412,8 +420,8 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _handleNameReview(String text) async {
-    final command = _normalizeVoiceText(text);
-    if (_isYes(command)) {
+    final command = normalizeVoiceCommand(text);
+    if (isVoiceYes(command)) {
       final previousName = _savedName;
       if (_pendingName == previousName) {
         setState(() => _voiceMode = _ProfileVoiceMode.commands);
@@ -423,6 +431,7 @@ class _ProfilePageState extends State<ProfilePage> {
       _nameController.text = _pendingName;
       setState(() {});
       await _saveName();
+      if (!mounted || !_voiceEnabled) return;
       final saved = _savedName == _pendingName && _savedName != previousName;
       setState(() => _voiceMode = _ProfileVoiceMode.commands);
       await _speakAndResume(
@@ -430,7 +439,7 @@ class _ProfilePageState extends State<ProfilePage> {
             ? 'تم تحديث الاسم بنجاح إلى $_savedName. $_profileVoicePrompt'
             : 'لم أتمكن من تحديث الاسم. يمكنك المحاولة مرة أخرى. $_profileVoicePrompt',
       );
-    } else if (_isNo(command)) {
+    } else if (isVoiceNo(command)) {
       await _startNameCapture();
     } else if (_isManualCommand(command)) {
       _nameController.text = _pendingName;
@@ -481,8 +490,8 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _handleActionConfirmation(String text) async {
-    final command = _normalizeVoiceText(text);
-    if (_isYes(command)) {
+    final command = normalizeVoiceCommand(text);
+    if (isVoiceYes(command)) {
       final action = _pendingAction;
       _pendingAction = null;
       if (action == _ProfileVoiceAction.signOut) {
@@ -490,7 +499,7 @@ class _ProfilePageState extends State<ProfilePage> {
       } else if (action == _ProfileVoiceAction.deleteAccount) {
         await _sendAccountDeletionLink(fromVoice: true);
       }
-    } else if (_isNo(command)) {
+    } else if (isVoiceNo(command)) {
       _pendingAction = null;
       setState(() => _voiceMode = _ProfileVoiceMode.commands);
       await _speakAndResume('تم الإلغاء. $_profileVoicePrompt');
@@ -504,7 +513,13 @@ class _ProfilePageState extends State<ProfilePage> {
     _silenceTimer?.cancel();
     _voiceRestartPending = false;
     _awaitingVoiceChoice = false;
-    await _stopProfileVoice();
+    _voiceEnabled = false;
+    final navigation = _navigation;
+    if (navigation.isOnPage(VoiceNavigationPage.profile)) {
+      await navigation.stop();
+    } else {
+      await _stopProfileVoice();
+    }
     if (!mounted) return;
     setState(() {
       _voiceMode = _ProfileVoiceMode.manual;
@@ -523,7 +538,7 @@ class _ProfilePageState extends State<ProfilePage> {
   Future<void> _openVoicePreferences() async {
     if (_openingVoicePreferences) return;
     _openingVoicePreferences = true;
-    final navigation = VoiceNavigationService.instance;
+    final navigation = _navigation;
     final inNavigation = navigation.isOnPage(VoiceNavigationPage.profile);
     final resumeVoice = _voiceEnabled || inNavigation;
     final askAgain = _awaitingVoiceChoice;
@@ -607,8 +622,9 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _confirmSignOut() async {
-    final resumeVoice = _voiceEnabled;
-    if (resumeVoice) await _stopProfileVoice();
+    final resumeVoice = _voiceEnabled || _navigation.isOnPage(VoiceNavigationPage.profile);
+    await _switchToManual();
+    if (!mounted) return;
     final shouldSignOut = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -631,49 +647,24 @@ class _ProfilePageState extends State<ProfilePage> {
       return;
     }
 
-    setState(() => _loggingOut = true);
-    try {
-      await _authService.signOut();
-      if (!mounted) return;
-      Navigator.of(context).pushAndRemoveUntil<void>(
-        MaterialPageRoute<void>(builder: (_) => const HomePage()),
-        (_) => false,
-      );
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('تعذر تسجيل الخروج. يرجى المحاولة مرة أخرى.');
-      setState(() => _loggingOut = false);
-    }
+    await _performSignOut(resumeVoiceOnFailure: resumeVoice);
   }
 
   Future<void> _confirmDeleteAccount() async {
-    final resumeVoice = _voiceEnabled;
-    if (resumeVoice) await _stopProfileVoice();
+    final resumeVoice = _voiceEnabled || _navigation.isOnPage(VoiceNavigationPage.profile);
+    await _switchToManual();
+    if (!mounted) return;
     final shouldDelete = await _showDeleteConfirmation();
     if (shouldDelete != true || !mounted) {
       if (resumeVoice && mounted) await _resumeProfileVoice();
       return;
     }
 
-    setState(() => _deletingAccount = true);
-    try {
-      await _authService.sendAccountDeletionLink();
-      if (!mounted) return;
-      _showMessage(
-        'أرسلنا رابط تأكيد حذف الحساب إلى بريدك الإلكتروني. افتحيه على هذا الجهاز لإكمال الحذف.',
-      );
-    } on FirebaseException catch (error) {
-      if (!mounted) return;
-      _showMessage(_firebaseMessage(error));
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('تعذر إرسال رابط الحذف. يرجى المحاولة مرة أخرى.');
-    } finally {
-      if (mounted) setState(() => _deletingAccount = false);
-    }
+    await _sendAccountDeletionLink();
+    if (resumeVoice && mounted) await _resumeProfileVoice();
   }
 
-  Future<void> _performSignOut() async {
+  Future<void> _performSignOut({bool resumeVoiceOnFailure = true}) async {
     if (!mounted) return;
     await _stopProfileVoice();
     if (!mounted) return;
@@ -691,43 +682,29 @@ class _ProfilePageState extends State<ProfilePage> {
       if (!mounted) return;
       setState(() => _loggingOut = false);
       _showMessage('تعذر تسجيل الخروج. حاول مرة أخرى.');
-      await _resumeProfileVoice();
+      if (resumeVoiceOnFailure) await _resumeProfileVoice();
     }
   }
 
   Future<void> _sendAccountDeletionLink({bool fromVoice = false}) async {
     if (!mounted) return;
     setState(() => _deletingAccount = true);
+    String message;
     try {
       await _authService.sendAccountDeletionLink();
-      if (!mounted) return;
-      const message =
-          'تم إرسال رابط إكمال حذف الحساب إلى بريدك الإلكتروني. افتح الرابط في البريد لإكمال الحذف.';
-      _showMessage(message);
-      if (fromVoice) {
-        setState(() => _voiceMode = _ProfileVoiceMode.commands);
-        await _speakAndResume('$message $_profileVoicePrompt');
-      }
+      message = 'أرسلنا رابط حذف الحساب إلى بريدك الإلكتروني. افتح الرابط على هذا الجهاز لإكمال الحذف.';
     } on FirebaseException catch (error) {
-      if (!mounted) return;
-      final message = _firebaseMessage(error);
-      _showMessage(message);
-      if (fromVoice) {
-        setState(() => _voiceMode = _ProfileVoiceMode.commands);
-        await _speakAndResume('$message $_profileVoicePrompt');
-      }
+      message = _firebaseMessage(error);
     } catch (error) {
-      debugPrint('Profile account deletion link request failed: $error');
-      if (!mounted) return;
-      const message = 'تعذر إرسال رابط حذف الحساب. حاول مرة أخرى.';
-      _showMessage(message);
-      if (fromVoice) {
-        setState(() => _voiceMode = _ProfileVoiceMode.commands);
-        await _speakAndResume('$message $_profileVoicePrompt');
-      }
-    } finally {
-      if (mounted) setState(() => _deletingAccount = false);
+      message = 'تعذر إرسال رابط حذف الحساب. حاول مرة أخرى.';
     }
+    if (!mounted) return;
+    setState(() {
+      _deletingAccount = false;
+      _voiceMode = _ProfileVoiceMode.commands;
+    });
+    _showMessage(message);
+    if (fromVoice) await _speakAndResume('$message $_profileVoicePrompt');
   }
 
   Future<bool?> _showDeleteConfirmation() {
@@ -740,6 +717,7 @@ class _ProfilePageState extends State<ProfilePage> {
   String? _validateName(String? value) {
     final name = value?.trim() ?? '';
     if (name.isEmpty) return 'يرجى إدخال الاسم الكامل.';
+    if (!fullNamePattern.hasMatch(name)) return 'الاسم يقبل الحروف والمسافات فقط.';
     if (name.length < 2 || name.length > 20) {
       return 'يجب أن يتراوح الاسم بين حرفين و20 حرفًا.';
     }
@@ -757,7 +735,7 @@ class _ProfilePageState extends State<ProfilePage> {
         return 'قاعدة البيانات غير متاحة حاليًا. تحقق من اتصالك ثم أعد المحاولة.';
       case 'wrong-password':
       case 'invalid-credential':
-        return 'كلمة المرور الحالية غير صحيحة.';
+        return 'تعذر التحقق من الحساب. اطلب رابطًا جديدًا وحاول مرة أخرى.';
       case 'requires-recent-login':
         return 'انتهت صلاحية التحقق. سجّل الدخول مرة أخرى ثم أعد المحاولة.';
       case 'weak-password':
@@ -815,6 +793,7 @@ class _ProfilePageState extends State<ProfilePage> {
                                 children: [
                                   TextFormField(
                                     controller: _nameController,
+                                    focusNode: _nameFocus,
                                     textCapitalization:
                                         TextCapitalization.words,
                                     onChanged: (_) => setState(() {}),
@@ -919,7 +898,7 @@ class _ProfilePageState extends State<ProfilePage> {
       }
 
     else if (index == 0) {
-     showLogoutDialog(context);
+     unawaited(_confirmSignOut());
     }
   },
 

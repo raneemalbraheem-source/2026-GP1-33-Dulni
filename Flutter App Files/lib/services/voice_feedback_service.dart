@@ -2,6 +2,7 @@
 import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 import 'voice_backend_service.dart';
@@ -21,7 +22,9 @@ class VoiceFeedbackService {
   Future<void>? _initializing;
   bool _isSpeaking = false;
   bool _disposed = false;
-  bool _preferencesLoaded = false;
+  String? _preferencesOwner;
+  Future<void>? _pendingPreferences;
+  int _preferencesRevision = 0;
 
   String _voicePersona = 'sara';
   double _speechRate = 1.0;
@@ -59,21 +62,30 @@ class VoiceFeedbackService {
       _playbackCompleter = null;
     });
 
-    if (!_preferencesLoaded) {
-      try {
-        final preferences = await VoicePreferencesService().load();
-        if (!_preferencesLoaded) {
-          _voicePersona = preferences.voicePersona;
-          _speechRate = preferences.speechRate;
-        }
-      } catch (error) {
-        // Guest users and offline sessions keep the safe defaults.
-        debugPrint('Voice preferences unavailable; using defaults: $error');
-      } finally {
-        _preferencesLoaded = true;
-      }
-    }
     _initialized = true;
+  }
+
+  Future<void> _useCurrentAccount() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (_preferencesOwner != uid) {
+      _preferencesOwner = uid;
+      final revision = ++_preferencesRevision;
+      _voicePersona = 'sara';
+      _speechRate = 1.0;
+      _pendingPreferences = uid == null ? null : _loadAccountPreferences(revision);
+    }
+    await _pendingPreferences;
+  }
+
+  Future<void> _loadAccountPreferences(int revision) async {
+    try {
+      final saved = await VoicePreferencesService().load();
+      if (revision != _preferencesRevision) return;
+      _voicePersona = saved.voicePersona;
+      _speechRate = saved.speechRate;
+    } catch (error) {
+      debugPrint('Voice preferences unavailable: $error');
+    }
   }
 
   void setVoicePersona(String persona) {
@@ -88,13 +100,14 @@ class VoiceFeedbackService {
     required String voicePersona,
     required double speechRate,
   }) async {
-    setVoicePersona(voicePersona);
-    if (speechRate < 0.3 || speechRate > 1.0) {
+    if (!speechRate.isFinite || speechRate < 0.3 || speechRate > 1.0) {
       throw ArgumentError.value(speechRate, 'speechRate');
     }
+    setVoicePersona(voicePersona);
     _speechRate = speechRate;
-    _preferencesLoaded = true;
-    if (!_initialized) await initialize();
+    _preferencesOwner = FirebaseAuth.instance.currentUser?.uid;
+    _preferencesRevision++;
+    _pendingPreferences = null;
   }
 
   Future<void> speak(
@@ -106,6 +119,7 @@ class VoiceFeedbackService {
 
     final requestId = ++_generationId;
     if (!_initialized) await initialize();
+    await _useCurrentAccount();
     if (_disposed || requestId != _generationId) return;
 
     final selectedPersona = voicePersona ?? _voicePersona;

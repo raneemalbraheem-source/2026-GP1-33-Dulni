@@ -1,8 +1,10 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/material.dart';
 
+import 'arabic_voice_command.dart';
 import 'speech_recognition_service.dart';
 import 'voice_feedback_service.dart';
 import 'permission_service.dart';
@@ -30,13 +32,26 @@ enum _VoiceNavigationMode {
 }
 
 class VoiceNavigationService {
-  VoiceNavigationService._();
+  VoiceNavigationService._()
+      : this.withServices(
+          SpeechRecognitionService.instance,
+          VoiceFeedbackService.instance,
+          PermissionService.requestMicrophonePermission,
+        );
+
+  @visibleForTesting
+  VoiceNavigationService.withServices(
+    this._speechService,
+    this._voiceService,
+    this._requestMicrophone,
+  );
 
   static final VoiceNavigationService instance =
       VoiceNavigationService._();
 
-  final _speechService = SpeechRecognitionService.instance;
-  final _voiceService = VoiceFeedbackService.instance;
+  final SpeechRecognitionService _speechService;
+  final VoiceFeedbackService _voiceService;
+  final Future<bool> Function(BuildContext) _requestMicrophone;
 
   bool _active = false;
   bool _busy = false;
@@ -121,7 +136,7 @@ class VoiceNavigationService {
       }
 
       final hasPermission =
-          await PermissionService.requestMicrophonePermission(context);
+          await _requestMicrophone(context);
 
       if (!isOnPage(currentPage)) return false;
       if (!context.mounted || !hasPermission) {
@@ -265,10 +280,7 @@ class VoiceNavigationService {
   Future<void> _handleNavigationChoice(String text) async {
   final command = _normalizeArabic(text);
 
-  if (command == 'نعم' ||
-      command == 'اي' ||
-      command == 'ايوه' ||
-      command == 'صحيح') {
+  if (isVoiceYes(command)) {
     _mode = _VoiceNavigationMode.commands;
 
     final availableCommands = <String>[];
@@ -305,9 +317,7 @@ await _speak(
     return;
   }
 
-  if (command == 'لا' ||
-      command == 'لأ' ||
-      command == 'الغاء') {
+  if (isVoiceNo(command)) {
     await _finishAndContinue();
     return;
   }

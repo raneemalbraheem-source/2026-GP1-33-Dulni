@@ -102,9 +102,11 @@ List<dynamic> _turnSteps = [];
       unawaited(_initializeHomeVoiceAndLocation());
     });
   }
+  bool get _homeIsCurrent => mounted && ModalRoute.of(context)?.isCurrent == true;
+
 Future<void> _initializeHomeVoiceAndLocation() async {
     await _requestPermissionsAndLoadLocation();
-    if (!mounted || _hasSpokenInitialGreeting) return;
+    if (!_homeIsCurrent || _hasSpokenInitialGreeting) return;
     _hasSpokenInitialGreeting = true;
     await _startHomeVoiceOnboarding();
   }
@@ -174,7 +176,7 @@ Future<void> _initializeHomeVoiceAndLocation() async {
   }
 
   Future<void> _listenOnceForCurrentStep() async {
-    if (!mounted || _isListening) return;
+    if (!_homeIsCurrent || _isListening) return;
     final completer = Completer<String>();
     var completed = false;
 
@@ -225,9 +227,11 @@ Future<void> _initializeHomeVoiceAndLocation() async {
     if (mounted) {
       setState(() => _isListening = false);
     }
+    // Profile may already own the shared microphone when a Home turn ends.
+    if (!_homeIsCurrent) return;
     await SpeechRecognitionService.instance.stopListening();
 
-    if (!mounted || _isNavigating) return;
+    if (!_homeIsCurrent || _isNavigating) return;
     await _handleFlowSpeechInput(spokenText);
   }
 
@@ -421,6 +425,7 @@ Future<void> _initializeHomeVoiceAndLocation() async {
     _routeStartLocation = null;
   }
 Future<void> _speakGuidance(String message, {bool force = false}) async {
+  if (!_isNavigating && !_homeIsCurrent) return;
   if (!_voiceGuidanceEnabled && !force) return;
   final clean = message.trim();
   if (clean.isEmpty || !mounted) return;
@@ -617,11 +622,11 @@ if (_selectedStartLocation != null && results.isNotEmpty) {
       _awaitingDestinationConfirmation = true;
 
       WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (!mounted) return;
+        if (!_homeIsCurrent) return;
         await VoiceFeedbackService.instance.speak(
           'أقرب نتيجة هي $chosenName. هل هذه الوجهة؟ قل نعم أو لا.',
         );
-        if (!mounted || !_awaitingDestinationConfirmation) return;
+        if (!_homeIsCurrent || !_awaitingDestinationConfirmation) return;
         setState(() => _isListening = true);
         await SpeechRecognitionService.instance.startListening(
           onResult: (replyText) {
@@ -1158,13 +1163,13 @@ if (_isNavigating && !_isFinishingTrip && !_isSpeakingGuidance) {
   }
 
   Future<void> _startVoiceDestinationSearch() async {
-    if (_isNavigating || _isCalculatingRoute || _isListening) return;
+    if (!_homeIsCurrent || _isNavigating || _isCalculatingRoute || _isListening) return;
 
     try {
       // Give the user a spoken prompt before opening the microphone.
       await VoiceFeedbackService.instance.speak('تفضل، اذكر اسم الوجهة.');
 
-      if (!mounted) return;
+      if (!_homeIsCurrent) return;
 
       setState(() {
         _isListening = true;
@@ -1173,7 +1178,7 @@ if (_isNavigating && !_isFinishingTrip && !_isSpeakingGuidance) {
 
       final started = await SpeechRecognitionService.instance.startListening(
         onResult: (recognizedText) {
-          if (!mounted) return;
+          if (!_homeIsCurrent) return;
 
           final text = recognizedText.trim();
           if (text.isEmpty) return;
@@ -1238,7 +1243,7 @@ _fromVoiceSearch = true;
     }
   }
 void _handleVoiceConfirmationReply(String rawReply) {
-    if (!_awaitingDestinationConfirmation || _pendingVoiceDestination == null) {
+    if (!_homeIsCurrent || !_awaitingDestinationConfirmation || _pendingVoiceDestination == null) {
       return;
     }
 

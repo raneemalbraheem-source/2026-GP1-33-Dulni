@@ -1,4 +1,3 @@
-
 import 'dart:async';
 
 import 'package:azure_speech_services/azure_speech_services.dart';
@@ -12,17 +11,31 @@ typedef SpeechStatusCallback = void Function(String status);
 typedef SpeechErrorCallback = void Function(String message);
 
 class SpeechRecognitionService {
-  SpeechRecognitionService._();
+  SpeechRecognitionService._()
+    : this.withServices(
+        VoiceBackendService.instance.getSttToken,
+        AzureRecognitionSession.new,
+      );
 
-  static final SpeechRecognitionService instance =
-      SpeechRecognitionService._();
+  @visibleForTesting
+  SpeechRecognitionService.withServices(this._fetchToken, this._newSession);
+
+  final Future<Map<String, dynamic>> Function() _fetchToken;
+  final AzureRecognitionSession Function({
+    required AzureSpeechConfig config,
+    required String locale,
+  })
+  _newSession;
+
+  static final SpeechRecognitionService instance = SpeechRecognitionService._();
 
   AzureRecognitionSession? _azure;
   StreamSubscription<TranscriptionState>? _subscription;
 
   bool _isStarting = false;
-
-  Future<void>? _disposeFuture;
+  bool _isClosing = false;
+  Future<void> _lifecycle = Future<void>.value();
+  int _generation = 0;
 
   final String _arabicLocaleId = 'ar-SA';
   final String _englishLocaleId = 'en-US';
@@ -49,10 +62,8 @@ class SpeechRecognitionService {
   Timer? _finalResultTimer;
   Timer? _partialResultTimer;
 
-  static const Duration _finalResultDelay =
-      Duration(milliseconds: 1600);
-  static const Duration _partialResultDelay =
-      Duration(milliseconds: 1200);
+  static const Duration _finalResultDelay = Duration(milliseconds: 1600);
+  static const Duration _partialResultDelay = Duration(milliseconds: 1200);
 
   Future<bool> initialize({
     SpeechStatusCallback? onStatus,
@@ -71,14 +82,10 @@ class SpeechRecognitionService {
         _cachedRegion != null &&
         _tokenExpiry != null &&
         now.isBefore(_tokenExpiry!)) {
-      return {
-        'token': _cachedToken!,
-        'region': _cachedRegion!,
-      };
+      return {'token': _cachedToken!, 'region': _cachedRegion!};
     }
 
-    final credentials =
-        await VoiceBackendService.instance.getSttToken();
+    final credentials = await _fetchToken();
 
     _cachedToken = credentials['token'] as String;
     _cachedRegion = credentials['region'] as String;
@@ -87,16 +94,11 @@ class SpeechRecognitionService {
     // Refresh slightly early to avoid expiration during recognition.
     _tokenExpiry = now.add(const Duration(minutes: 8));
 
-    return {
-      'token': _cachedToken!,
-      'region': _cachedRegion!,
-    };
+    return {'token': _cachedToken!, 'region': _cachedRegion!};
   }
 
   String _normalizeLocale(String? localeId) {
-    final locale = (localeId ?? 'ar-SA')
-        .replaceAll('_', '-')
-        .toLowerCase();
+    final locale = (localeId ?? 'ar-SA').replaceAll('_', '-').toLowerCase();
 
     if (locale.startsWith('en')) {
       return 'en-US';
@@ -111,13 +113,38 @@ class SpeechRecognitionService {
     SpeechErrorCallback? onError,
     String? localeId,
     bool useLastPartialOnStop = false,
-  }) async {
-    await initialize(onStatus: onStatus, onError: onError);
+  }) {
+    final generation = _generation;
+    return _inOrder(() async {
+      if (generation != _generation || isListening) return false;
+      // The peer can finish before its notListening event is delivered.
+      if (_azure != null) await _disposeAzure(flushPendingResults: true);
+      if (generation != _generation) return false;
+      await initialize(onStatus: onStatus, onError: onError);
+      return _startSession(
+        generation,
+        onResult,
+        localeId,
+        useLastPartialOnStop,
+      );
+    });
+  }
 
-    if (isListening || _isStarting) {
-      return false;
-    }
+  Future<T> _inOrder<T>(Future<T> Function() action) {
+    final result = _lifecycle.then((_) => action());
+    _lifecycle = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
 
+  Future<bool> _startSession(
+    int generation,
+    SpeechTextCallback onResult,
+    String? localeId,
+    bool useLastPartialOnStop,
+  ) async {
     _isStarting = true;
     _activeResultCallback = onResult;
     _lastFinalizedCount = 0;
@@ -128,6 +155,7 @@ class SpeechRecognitionService {
 
     try {
       final credentials = await _getAzureCredentials();
+      if (generation != _generation) return false;
 
       final language = _normalizeLocale(localeId);
 
@@ -136,33 +164,28 @@ class SpeechRecognitionService {
         token: credentials['token']!,
       );
 
-      final azure = AzureRecognitionSession(
-        config: config,
-        locale: language,
-      );
+      final azure = _newSession(config: config, locale: language);
 
       _azure = azure;
 
       _subscription = azure.transcription.stream.listen(
-      _handleTranscriptionState,
-      onError: (error, stackTrace) {
-        debugPrint('Azure STT stream error: $error');
-        debugPrintStack(stackTrace: stackTrace);
+        _handleTranscriptionState,
+        onError: (error, stackTrace) {
+          debugPrint('Azure STT stream error: $error');
+          debugPrintStack(stackTrace: stackTrace);
 
-        _lastError = error.toString();
+          _lastError = error.toString();
 
-        _onError?.call(
-          'Speech recognition connection failed.',
-        );
-      },
-      onDone: () {
-        debugPrint('Azure STT stream closed.');
-      },
-    );
+          _onError?.call('Speech recognition connection failed.');
+        },
+        onDone: () {
+          debugPrint('Azure STT stream closed.');
+        },
+      );
 
       await azure.startListening();
 
-      if (!azure.isListening()) {
+      if (generation != _generation || !azure.isListening()) {
         await _disposeAzure();
         return false;
       }
@@ -173,9 +196,7 @@ class SpeechRecognitionService {
       debugPrint('Azure STT start error: $error');
       debugPrintStack(stackTrace: stackTrace);
 
-      _onError?.call(
-        'Unable to start speech recognition.',
-      );
+      _onError?.call('Unable to start speech recognition.');
 
       await _disposeAzure();
       return false;
@@ -217,8 +238,7 @@ class SpeechRecognitionService {
     }
 
     if (finalized.length > _lastFinalizedCount) {
-      final newResults =
-          finalized.skip(_lastFinalizedCount).toList();
+      final newResults = finalized.skip(_lastFinalizedCount).toList();
 
       _lastFinalizedCount = finalized.length;
 
@@ -232,8 +252,19 @@ class SpeechRecognitionService {
       }
     }
 
-    if (!state.isListening && !_isStarting) {
-      _onStatus?.call('notListening');
+    final session = _azure;
+    if (!state.isListening &&
+        !_isStarting &&
+        !_isClosing &&
+        session != null &&
+        !session.isListening()) {
+      unawaited(
+        _inOrder(() async {
+          if (!identical(_azure, session)) return;
+          await _disposeAzure(flushPendingResults: true);
+          _onStatus?.call('notListening');
+        }),
+      );
     }
   }
 
@@ -241,10 +272,7 @@ class SpeechRecognitionService {
     _pendingFinalResults.add(text);
 
     _finalResultTimer?.cancel();
-    _finalResultTimer = Timer(
-      _finalResultDelay,
-      _deliverPendingResults,
-    );
+    _finalResultTimer = Timer(_finalResultDelay, _deliverPendingResults);
   }
 
   void _deliverPendingResults() {
@@ -283,77 +311,65 @@ class SpeechRecognitionService {
     _pendingFinalResults.clear();
   }
 
-  Future<void> stopListening() async {
-    final partial = _latestPartialText;
-    if (_useLastPartialOnStop &&
-        _pendingFinalResults.isEmpty &&
-        partial != null &&
-        partial.trim().isNotEmpty) {
-      _deliverPartialResult(partial);
+  Future<void> stopListening() => _endSession(flushPendingResults: true);
+
+  Future<void> cancelListening() => _endSession(flushPendingResults: false);
+
+  Future<void> _endSession({required bool flushPendingResults}) {
+    _generation++;
+    if (!flushPendingResults) _activeResultCallback = null;
+    return _inOrder(() async {
+      await _disposeAzure(flushPendingResults: flushPendingResults);
+      _onStatus?.call('notListening');
+    });
+  }
+
+  Future<void> _disposeAzure({bool flushPendingResults = false}) async {
+    final subscription = _subscription;
+    final azure = _azure;
+
+    _isClosing = true;
+    if (flushPendingResults) {
+      try {
+        await azure?.finishInput();
+      } catch (error) {
+        debugPrint('Azure STT end-of-stream error: $error');
+      }
+      final partial = _latestPartialText;
+      if (_useLastPartialOnStop &&
+          _pendingFinalResults.isEmpty &&
+          partial != null) {
+        _deliverPartialResult(partial);
+      }
+      _deliverPendingResults();
+    } else {
+      _clearPendingResults();
     }
-    await _disposeAzure(flushPendingResults: true);
-    _onStatus?.call('notListening');
-  }
 
-  Future<void> cancelListening() async {
-    await _disposeAzure();
-    _onStatus?.call('notListening');
-  }
+    _subscription = null;
+    _azure = null;
+    _activeResultCallback = null;
+    _lastFinalizedCount = 0;
+    _partialResultTimer?.cancel();
+    _partialResultTimer = null;
+    _latestPartialText = null;
+    _useLastPartialOnStop = false;
 
-  Future<void> _disposeAzure({
-  bool flushPendingResults = false,
-}) {
-  // إذا كانت عملية التنظيف جارية، ننتظر نفس العملية.
-  if (_disposeFuture != null) {
-    return _disposeFuture!;
-  }
-
-  final future = _performDispose(
-    flushPendingResults: flushPendingResults,
-  );
-
-  _disposeFuture = future;
-
-  return future.whenComplete(() {
-    _disposeFuture = null;
-  });
-}
-
-Future<void> _performDispose({
-  required bool flushPendingResults,
-}) async {
-  final subscription = _subscription;
-  final azure = _azure;
-
-  if (flushPendingResults) {
-    _deliverPendingResults();
-  } else {
-    _clearPendingResults();
-  }
-
-  _subscription = null;
-  _azure = null;
-  _activeResultCallback = null;
-  _lastFinalizedCount = 0;
-  _partialResultTimer?.cancel();
-  _partialResultTimer = null;
-  _latestPartialText = null;
-  _useLastPartialOnStop = false;
-
-  try {
-    await subscription?.cancel();
-  } catch (error, stackTrace) {
-    debugPrint('Azure STT subscription cancel error: $error');
-    debugPrintStack(stackTrace: stackTrace);
-  }
-
-  if (azure != null) {
     try {
-      await azure.dispose();
+      await subscription?.cancel();
     } catch (error, stackTrace) {
-      debugPrint('Azure STT dispose error: $error');
+      debugPrint('Azure STT subscription cancel error: $error');
       debugPrintStack(stackTrace: stackTrace);
     }
+
+    if (azure != null) {
+      try {
+        await azure.dispose();
+      } catch (error, stackTrace) {
+        debugPrint('Azure STT dispose error: $error');
+        debugPrintStack(stackTrace: stackTrace);
+      }
+    }
+    _isClosing = false;
   }
-}
 }
