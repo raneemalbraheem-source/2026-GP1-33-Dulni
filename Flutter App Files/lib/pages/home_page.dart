@@ -22,6 +22,7 @@ import 'favorite_page.dart';
 import 'guest_access_page.dart';
 import '../services/favorite_service.dart';
 import 'dart:math' as math;
+
 enum _VoiceFlowStep {
   idle,
   awaitingStartChoice,
@@ -29,6 +30,15 @@ enum _VoiceFlowStep {
   awaitingDestinationConfirmation,
   awaitingStartTripConfirmation,
 }
+
+class _PlaceSearchException implements Exception {
+  const _PlaceSearchException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -42,6 +52,31 @@ class _HomePageState extends State<HomePage> {
   final String _geoapifyApiKey = 'd305829611ef40c487716573e326a0bb';
   final ORSService _orsService = ORSService();
 
+  static const Set<String> _yesWords = {
+    'نعم',
+    'ايه',
+    'ايوه',
+    'اي',
+    'صح',
+    'صحيح',
+    'تمام',
+    'موافق',
+    'ابدا',
+    'بدء',
+    'يلا',
+    'yes',
+    'ok',
+    'okay',
+    'اوكي',
+  };
+  static const Set<String> _noWords = {
+    'لا',
+    'الغاء',
+    'no',
+    'غلط',
+    'ليس',
+  };
+
   final TextEditingController _startController = TextEditingController();
   final TextEditingController _destinationController = TextEditingController();
 
@@ -49,9 +84,9 @@ class _HomePageState extends State<HomePage> {
   GoogleMapController? _mapController;
   Timer? _searchDebounce;
   StreamSubscription<Position>? _positionSubscription;
-bool _fromVoiceSearch = false;
-bool _awaitingDestinationConfirmation = false;
-Map<String, dynamic>? _pendingVoiceDestination;
+  StreamSubscription<ServiceStatus>? _serviceStatusSub;
+
+  Map<String, dynamic>? _pendingVoiceDestination;
   bool _locationPermissionGranted = false;
   bool _isSelectingPlace = false;
   bool _isCalculatingRoute = false;
@@ -59,10 +94,19 @@ Map<String, dynamic>? _pendingVoiceDestination;
   bool _isFinishingTrip = false;
   bool _isListening = false;
   bool _searchingForStart = false;
-_VoiceFlowStep _voiceFlowStep = _VoiceFlowStep.idle;
-bool _hasSpokenInitialGreeting = false;
-bool _isVoiceFlowRunning = false;
-bool _searchingVoiceStartPlace = false;
+
+  // ---- Voice flow state ----
+  _VoiceFlowStep _voiceFlowStep = _VoiceFlowStep.idle;
+  bool _hasSpokenInitialGreeting = false;
+  bool _isVoiceFlowRunning = false;
+  bool _voiceFlowCancelled = false;
+  bool _captureBusy = false;
+  bool _micPermissionChecked = false;
+  bool _micPermissionGranted = false;
+  int _voiceFailedAttempts = 0;
+  int _speakingCount = 0;
+  Completer<String>? _captureCompleter;
+
   int _searchRequestId = 0;
   List<Map<String, dynamic>> _predictions = [];
   String? _searchMessage;
@@ -82,12 +126,16 @@ bool _searchingVoiceStartPlace = false;
   String _routeDurationLabel = '';
   String? _activeSessionId;
 
-bool _voiceGuidanceEnabled = true;
-bool _followUserCamera = true;
-bool _isSpeakingGuidance = false;
-double _currentHeading = 0;
-String _currentInstructionText = '';
-List<dynamic> _turnSteps = [];
+  bool _voiceGuidanceEnabled = true;
+  bool _followUserCamera = true;
+  bool _isSpeakingGuidance = false;
+  double _currentHeading = 0;
+  String _currentInstructionText = '';
+  List<dynamic> _turnSteps = [];
+  DateTime _lastAutoCameraMove = DateTime.fromMillisecondsSinceEpoch(0);
+
+  bool get _flowActive => mounted && !_isNavigating && !_voiceFlowCancelled;
+
   @override
   void initState() {
     super.initState();
@@ -102,7 +150,8 @@ List<dynamic> _turnSteps = [];
       unawaited(_initializeHomeVoiceAndLocation());
     });
   }
-Future<void> _initializeHomeVoiceAndLocation() async {
+
+  Future<void> _initializeHomeVoiceAndLocation() async {
     await _requestPermissionsAndLoadLocation();
     if (!mounted || _hasSpokenInitialGreeting) return;
     _hasSpokenInitialGreeting = true;
@@ -126,7 +175,12 @@ Future<void> _initializeHomeVoiceAndLocation() async {
   Future<void> _startHomeVoiceOnboarding() async {
     if (_isVoiceFlowRunning || _isNavigating || !mounted) return;
     _isVoiceFlowRunning = true;
+    _voiceFlowCancelled = false;
+    _voiceFailedAttempts = 0;
     try {
+      // Make sure the voice used now is the saved voice of THIS account.
+      await VoiceFeedbackService.instance.reloadPreferences();
+
       final user = FirebaseAuth.instance.currentUser;
       if (user != null) {
         final name = await _resolveSignedInUserName(user);
@@ -137,191 +191,425 @@ Future<void> _initializeHomeVoiceAndLocation() async {
       } else {
         await _speakGuidance('أهلاً بك.', force: true);
       }
-      if (!mounted || _isNavigating) return;
+      if (!_flowActive) return;
       await _promptAndListenForStartPoint();
     } finally {
       _isVoiceFlowRunning = false;
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Voice flow: every step speaks, listens once, then decides what is next.
+  // ---------------------------------------------------------------------------
+
   Future<void> _promptAndListenForStartPoint() async {
-    if (!mounted || _isNavigating) return;
+    if (!_flowActive) return;
     _voiceFlowStep = _VoiceFlowStep.awaitingStartChoice;
     await _speakGuidance(
       'ما هي نقطة البداية؟ هل هي موقعك الحالي أم مكان آخر؟',
       force: true,
     );
-    if (!mounted || _isNavigating) return;
+    if (!_flowActive) return;
     await _listenOnceForCurrentStep();
   }
 
   Future<void> _promptAndListenForDestination() async {
-    if (!mounted || _isNavigating) return;
+    if (!_flowActive) return;
     _voiceFlowStep = _VoiceFlowStep.awaitingDestination;
     await _speakGuidance('ما هي وجهة الوصول؟', force: true);
-    if (!mounted || _isNavigating) return;
+    if (!_flowActive) return;
+    await _listenOnceForCurrentStep();
+  }
+
+  Future<void> _promptAndListenForDestinationConfirmation() async {
+    if (!_flowActive) return;
+    final pending = _pendingVoiceDestination;
+    if (pending == null) {
+      await _promptAndListenForDestination();
+      return;
+    }
+    _voiceFlowStep = _VoiceFlowStep.awaitingDestinationConfirmation;
+    await _speakGuidance(
+      'أقرب نتيجة هي ${_placeName(pending)}. هل هذه الوجهة؟ قل نعم أو لا.',
+      force: true,
+    );
+    if (!_flowActive) return;
     await _listenOnceForCurrentStep();
   }
 
   Future<void> _promptAndListenForTripStartConfirmation() async {
-    if (!mounted || _isNavigating) return;
+    if (!_flowActive) return;
     _voiceFlowStep = _VoiceFlowStep.awaitingStartTripConfirmation;
     await _speakGuidance(
       'تم رسم المسار. المسافة $_routeDistanceLabel والوقت المتوقع $_routeDurationLabel. هل نبدأ الرحلة؟ قل نعم أو لا.',
       force: true,
     );
-    if (!mounted || _isNavigating) return;
+    if (!_flowActive) return;
     await _listenOnceForCurrentStep();
   }
 
   Future<void> _listenOnceForCurrentStep() async {
-    if (!mounted || _isListening) return;
-    final completer = Completer<String>();
-    var completed = false;
-
-    void finishWith(String text) {
-      if (!completed) {
-        completed = true;
-        completer.complete(text.trim());
-      }
-    }
-
-    setState(() => _isListening = true);
-
-    final started = await SpeechRecognitionService.instance.startListening(
-      onResult: (recognizedText) {
-        final trimmed = recognizedText.trim();
-        if (trimmed.isNotEmpty) {
-          finishWith(trimmed);
-        }
-      },
-      onStatus: (status) {
-        if (!mounted) return;
-        final listeningNow = status == 'listening';
-        setState(() => _isListening = listeningNow);
-        if (!listeningNow && !completed) {
-          finishWith('');
-        }
-      },
-      onError: (_) {
-        if (!mounted) {
-          finishWith('');
-          return;
-        }
-        setState(() => _isListening = false);
-        finishWith('');
-      },
-    );
-
-    if (!started) {
-      if (mounted) setState(() => _isListening = false);
-      return;
-    }
-
-    final spokenText = await completer.future.timeout(
-      const Duration(seconds: 8),
-      onTimeout: () => '',
-    );
-
-    if (mounted) {
-      setState(() => _isListening = false);
-    }
-    await SpeechRecognitionService.instance.stopListening();
-
-    if (!mounted || _isNavigating) return;
+    final spokenText = await _captureSpeech();
+    if (!_flowActive) return;
     await _handleFlowSpeechInput(spokenText);
   }
 
-  Future<void> _handleFlowSpeechInput(String spokenText) async {
-    final clean = spokenText.trim();
-    if (clean.isEmpty) {
-      if (_voiceFlowStep == _VoiceFlowStep.awaitingStartChoice) {
-        await _promptAndListenForStartPoint();
-      } else if (_voiceFlowStep == _VoiceFlowStep.awaitingDestination) {
-        await _promptAndListenForDestination();
-      } else if (_voiceFlowStep == _VoiceFlowStep.awaitingStartTripConfirmation) {
-        await _promptAndListenForTripStartConfirmation();
-      }
-      return;
-    }
+  Future<bool> _ensureMicPermission() async {
+    if (_micPermissionChecked) return _micPermissionGranted;
+    if (!mounted) return false;
 
-    if (_voiceFlowStep == _VoiceFlowStep.awaitingStartChoice) {
-      final lower = clean.toLowerCase();
-      final wantsCurrentLocation = lower.contains('موقعي') ||
-          lower.contains('الحالي') ||
-          lower.contains('موقعي الحالي') ||
-          lower.contains('من موقعي') ||
-          lower.contains('الافتراضي') ||
-          lower.contains('الموقع الحالي') ||
-          lower.contains('نفس المكان');
+    final granted = await PermissionService.requestMicrophonePermission(
+      context,
+    );
+    _micPermissionChecked = true;
+    _micPermissionGranted = granted;
 
-      if (wantsCurrentLocation) {
-        _voiceFlowStep = _VoiceFlowStep.idle;
-        await _useCurrentLocationAsStart();
-        if (!mounted || _isNavigating) return;
-        await _promptAndListenForDestination();
-      } else {
-        _searchingForStart = true;
-        _searchingVoiceStartPlace = true;
-        _startController.value = TextEditingValue(
-          text: clean,
-          selection: TextSelection.collapsed(offset: clean.length),
-        );
-        _onStartSearchChanged(clean);
-        await _speakGuidance(
-          'تم التعرف على نقطة البداية $clean. جاري البحث.',
-          force: true,
-        );
-        await _listenOnceForCurrentStep();
-      }
-      return;
-    }
-
-    if (_voiceFlowStep == _VoiceFlowStep.awaitingDestination) {
+    if (!granted) {
+      _voiceFlowCancelled = true;
       _voiceFlowStep = _VoiceFlowStep.idle;
-      _searchingForStart = false;
-      _fromVoiceSearch = true;
-      _destinationController.value = TextEditingValue(
-        text: clean,
-        selection: TextSelection.collapsed(offset: clean.length),
+      _showMessage(
+        'إذن الميكروفون مطلوب للتحكم الصوتي. يمكنك استخدام الأزرار بدلًا منه.',
+        isError: true,
       );
-      _onDestinationSearchChanged(clean);
+    }
+    return granted;
+  }
+
+  /// Listens once and returns the recognised text ('' when nothing was heard).
+  ///
+  /// The wait ends only on a result, an error, or the timeout. A bare
+  /// "notListening" status no longer ends it, because the final result can
+  /// arrive up to ~1.6 s after that status.
+  Future<String> _captureSpeech() async {
+    if (!_flowActive || _captureBusy) return '';
+    if (!await _ensureMicPermission()) return '';
+    if (!_flowActive) return '';
+
+    _captureBusy = true;
+    final completer = Completer<String>();
+    _captureCompleter = completer;
+
+    void finishWith(String text) {
+      if (!completer.isCompleted) completer.complete(text.trim());
+    }
+
+    try {
+      // Let the end of the spoken prompt fade so the mic does not hear it.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (!_flowActive) return '';
+
+      if (mounted) setState(() => _isListening = true);
+
+      final started = await SpeechRecognitionService.instance.startListening(
+        onResult: finishWith,
+        onStatus: (status) {
+          if (!mounted) return;
+          setState(() => _isListening = status == 'listening');
+        },
+        onError: (_) => finishWith(''),
+        localeId: SpeechRecognitionService.instance.arabicLocaleId,
+        useLastPartialOnStop: true,
+      );
+
+      if (!started) return '';
+
+      try {
+        return await completer.future.timeout(const Duration(seconds: 10));
+      } on TimeoutException {
+        // Stopping flushes whatever was already recognised.
+        await SpeechRecognitionService.instance.stopListening();
+        return completer.isCompleted ? await completer.future : '';
+      }
+    } finally {
+      _captureBusy = false;
+      if (identical(_captureCompleter, completer)) _captureCompleter = null;
+      await SpeechRecognitionService.instance.stopListening();
+      if (mounted) setState(() => _isListening = false);
+    }
+  }
+
+  Future<void> _cancelVoiceFlow() async {
+    _voiceFlowCancelled = true;
+    _voiceFlowStep = _VoiceFlowStep.idle;
+
+    final pendingCapture = _captureCompleter;
+    if (pendingCapture != null && !pendingCapture.isCompleted) {
+      pendingCapture.complete('');
+    }
+
+    await VoiceFeedbackService.instance.stop();
+    await SpeechRecognitionService.instance.cancelListening();
+    if (mounted) setState(() => _isListening = false);
+  }
+
+  String _normalizeArabic(String text) {
+    return text
+        .replaceAll(RegExp(r'[\u064B-\u0652\u0640]'), '')
+        .replaceAll(RegExp(r'[أإآ]'), 'ا')
+        .replaceAll('ى', 'ي')
+        .replaceAll(RegExp(r'[.,،؛:!?؟"“”()\[\]{}]'), ' ')
+        .trim()
+        .toLowerCase();
+  }
+
+  bool _containsWord(String text, Set<String> words) {
+    return _normalizeArabic(text)
+        .split(RegExp(r'\s+'))
+        .any((word) => words.contains(word));
+  }
+
+  bool _isNoReply(String text) => _containsWord(text, _noWords);
+
+  bool _isYesReply(String text) => _containsWord(text, _yesWords);
+
+  Future<void> _retryVoiceStep([_VoiceFlowStep? step]) async {
+    final target = step ?? _voiceFlowStep;
+    _voiceFailedAttempts++;
+
+    if (_voiceFailedAttempts >= 3) {
+      _voiceFlowStep = _VoiceFlowStep.idle;
       await _speakGuidance(
-        'تم التعرف على الوجهة $clean. جاري البحث.',
+        'لم أتمكن من فهم الصوت. يمكنك استخدام الأزرار على الشاشة، أو الضغط على المايك للمحاولة مجددًا.',
         force: true,
       );
       return;
     }
 
-    if (_voiceFlowStep == _VoiceFlowStep.awaitingStartTripConfirmation) {
-      final lower = clean.toLowerCase();
-      final isYes = lower.contains('نعم') ||
-          lower.contains('ايه') ||
-          lower.contains('ايوه') ||
-          lower.contains('أيوه') ||
-          lower.contains('ابدأ') ||
-          lower.contains('ابدا') ||
-          lower.contains('بدء') ||
-          lower.contains('تمام') ||
-          lower.contains('موافق') ||
-          lower.contains('yes');
-
-      final isNo = lower.contains('لا') ||
-          lower.contains('لأ') ||
-          lower.contains('الغاء') ||
-          lower.contains('إلغاء') ||
-          lower.contains('no');
-
-      if (isYes) {
-        _voiceFlowStep = _VoiceFlowStep.idle;
-        await _startTrip();
-      } else if (isNo) {
-        _voiceFlowStep = _VoiceFlowStep.idle;
-        await _speakGuidance('تم إلغاء بدء الرحلة.', force: true);
-      } else {
+    switch (target) {
+      case _VoiceFlowStep.awaitingStartChoice:
+        await _promptAndListenForStartPoint();
+        break;
+      case _VoiceFlowStep.awaitingDestination:
+        await _promptAndListenForDestination();
+        break;
+      case _VoiceFlowStep.awaitingDestinationConfirmation:
+        await _promptAndListenForDestinationConfirmation();
+        break;
+      case _VoiceFlowStep.awaitingStartTripConfirmation:
         await _promptAndListenForTripStartConfirmation();
-      }
+        break;
+      case _VoiceFlowStep.idle:
+        break;
     }
   }
+
+  Future<void> _handleFlowSpeechInput(String spokenText) async {
+    if (!_flowActive) return;
+    final clean = spokenText.trim();
+
+    if (clean.isEmpty) {
+      await _retryVoiceStep();
+      return;
+    }
+
+    switch (_voiceFlowStep) {
+      case _VoiceFlowStep.awaitingStartChoice:
+        await _onStartChoiceSpoken(clean);
+        break;
+      case _VoiceFlowStep.awaitingDestination:
+        await _onDestinationSpoken(clean);
+        break;
+      case _VoiceFlowStep.awaitingDestinationConfirmation:
+        await _onDestinationConfirmationSpoken(clean);
+        break;
+      case _VoiceFlowStep.awaitingStartTripConfirmation:
+        await _onTripConfirmationSpoken(clean);
+        break;
+      case _VoiceFlowStep.idle:
+        break;
+    }
+  }
+
+  Future<void> _onStartChoiceSpoken(String spoken) async {
+    final normalized = _normalizeArabic(spoken);
+    const currentLocationHints = [
+      'موقعي',
+      'الحالي',
+      'الافتراضي',
+      'نفس المكان',
+      'هنا',
+    ];
+    final wantsCurrentLocation = currentLocationHints.any(normalized.contains);
+
+    if (wantsCurrentLocation) {
+      _voiceFailedAttempts = 0;
+      await _useCurrentLocationAsStart();
+      if (!_flowActive) return;
+
+      if (_currentLocation == null) {
+        await _speakGuidance(
+          'تعذر تحديد موقعك الحالي. قل اسم مكان آخر كنقطة بداية.',
+          force: true,
+        );
+        await _retryVoiceStep(_VoiceFlowStep.awaitingStartChoice);
+        return;
+      }
+
+      await _speakGuidance(
+        'سيتم استخدام موقعك الحالي كنقطة بداية.',
+        force: true,
+      );
+      await _promptAndListenForDestination();
+      return;
+    }
+
+    // A named place was spoken: search it and use the nearest result.
+    List<Map<String, dynamic>> results;
+    try {
+      results = await _fetchPlaces(spoken);
+    } catch (error) {
+      debugPrint('Voice start search failed: $error');
+      if (!_flowActive) return;
+      await _speakGuidance(
+        error is _PlaceSearchException
+            ? error.message
+            : 'تعذر الاتصال بخدمة البحث.',
+        force: true,
+      );
+      await _retryVoiceStep(_VoiceFlowStep.awaitingStartChoice);
+      return;
+    }
+    if (!_flowActive) return;
+
+    if (results.isEmpty) {
+      await _speakGuidance('لم أجد هذا المكان. حاول مرة أخرى.', force: true);
+      await _retryVoiceStep(_VoiceFlowStep.awaitingStartChoice);
+      return;
+    }
+
+    _voiceFailedAttempts = 0;
+    final chosen = results.first;
+    _searchingForStart = true;
+    await _selectPrediction(chosen);
+    if (!_flowActive) return;
+    await _speakGuidance(
+      'تم تحديد نقطة البداية: ${_placeName(chosen)}.',
+      force: true,
+    );
+    await _promptAndListenForDestination();
+  }
+
+  Future<void> _onDestinationSpoken(String spoken) async {
+    _searchingForStart = false;
+    _destinationController.value = TextEditingValue(
+      text: spoken,
+      selection: TextSelection.collapsed(offset: spoken.length),
+    );
+    if (mounted) {
+      setState(() {
+        _selectedDestination = null;
+        _predictions = [];
+        _searchMessage = null;
+        _clearRouteVisuals();
+        _markers.removeWhere(
+          (marker) => marker.markerId.value == 'destination_marker',
+        );
+      });
+    }
+
+    List<Map<String, dynamic>> results;
+    try {
+      results = await _fetchPlaces(spoken);
+    } catch (error) {
+      debugPrint('Voice destination search failed: $error');
+      if (!_flowActive) return;
+      await _speakGuidance(
+        error is _PlaceSearchException
+            ? error.message
+            : 'تعذر الاتصال بخدمة البحث.',
+        force: true,
+      );
+      await _retryVoiceStep(_VoiceFlowStep.awaitingDestination);
+      return;
+    }
+    if (!_flowActive) return;
+
+    if (results.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _searchMessage = 'لم يتم العثور على أماكن مطابقة. جرّب اسمًا آخر.';
+        });
+      }
+      await _speakGuidance(
+        'لم أجد وجهة بهذا الاسم. حاول مرة أخرى.',
+        force: true,
+      );
+      await _retryVoiceStep(_VoiceFlowStep.awaitingDestination);
+      return;
+    }
+
+    if (mounted) setState(() => _predictions = results);
+    _voiceFailedAttempts = 0;
+    _pendingVoiceDestination = results.first;
+    await _promptAndListenForDestinationConfirmation();
+  }
+
+  Future<void> _onDestinationConfirmationSpoken(String spoken) async {
+    final candidate = _pendingVoiceDestination;
+    if (candidate == null) {
+      await _promptAndListenForDestination();
+      return;
+    }
+
+    if (_isNoReply(spoken)) {
+      _pendingVoiceDestination = null;
+      _voiceFailedAttempts = 0;
+      if (mounted) {
+        setState(() {
+          _predictions = [];
+          _destinationController.clear();
+        });
+      }
+      await _promptAndListenForDestination();
+      return;
+    }
+
+    if (_isYesReply(spoken)) {
+      _pendingVoiceDestination = null;
+      _voiceFailedAttempts = 0;
+      _searchingForStart = false;
+      await _selectPrediction(candidate);
+      if (!_flowActive) return;
+
+      await _speakGuidance('تم اختيار الوجهة. جاري حساب المسار.', force: true);
+      if (!_flowActive) return;
+
+      await _calculateAndDrawRoute();
+      if (!_flowActive) return;
+
+      if (_routePoints.isEmpty) {
+        // The failure was already announced; let the user pick another place.
+        await _promptAndListenForDestination();
+        return;
+      }
+      await _promptAndListenForTripStartConfirmation();
+      return;
+    }
+
+    await _retryVoiceStep(_VoiceFlowStep.awaitingDestinationConfirmation);
+  }
+
+  Future<void> _onTripConfirmationSpoken(String spoken) async {
+    if (_isNoReply(spoken)) {
+      _voiceFlowStep = _VoiceFlowStep.idle;
+      await _speakGuidance('تم إلغاء بدء الرحلة.', force: true);
+      return;
+    }
+
+    if (_isYesReply(spoken)) {
+      _voiceFlowStep = _VoiceFlowStep.idle;
+      _voiceFailedAttempts = 0;
+      await _startTrip();
+      return;
+    }
+
+    await _retryVoiceStep(_VoiceFlowStep.awaitingStartTripConfirmation);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Permissions and location
+  // ---------------------------------------------------------------------------
+
   Future<void> _requestPermissionsAndLoadLocation() async {
     final granted = await PermissionService.requestLocationPermission(context);
     if (!mounted) return;
@@ -340,10 +628,11 @@ Future<void> _initializeHomeVoiceAndLocation() async {
   Future<void> _loadCurrentLocation({required bool moveCamera}) async {
     try {
       if (!await Geolocator.isLocationServiceEnabled()) {
-        if (mounted)
+        if (mounted) {
           _showMessage(
             'خدمة الموقع متوقفة. فعّلها أو اختر نقطة بداية على الخريطة.',
           );
+        }
         return;
       }
 
@@ -353,8 +642,9 @@ Future<void> _initializeHomeVoiceAndLocation() async {
       }
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
-        if (mounted)
+        if (mounted) {
           _showMessage('إذن الموقع غير متاح. يمكنك تحديد نقطة البداية يدويًا.');
+        }
         return;
       }
 
@@ -375,10 +665,11 @@ Future<void> _initializeHomeVoiceAndLocation() async {
       }
     } catch (error) {
       debugPrint('Unable to retrieve current location: $error');
-      if (mounted)
+      if (mounted) {
         _showMessage(
           'تعذر تحديد موقعك الحالي. اختر نقطة البداية من الخريطة أو تحقق من إذن الموقع.',
         );
+      }
     }
   }
 
@@ -399,17 +690,31 @@ Future<void> _initializeHomeVoiceAndLocation() async {
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('تسجيل الدخول مطلوب'),
-        content: const Text('سجّل الدخول أو أنشئ حسابًا لحفظ الرحلات والبيانات الشخصية.'),
+        content: const Text(
+          'سجّل الدخول أو أنشئ حسابًا لحفظ الرحلات والبيانات الشخصية.',
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('لاحقًا')),
-          TextButton(onPressed: () => Navigator.pop(dialogContext, 'signup'), child: const Text('إنشاء حساب')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'login'), child: const Text('تسجيل الدخول')),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('لاحقًا'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, 'signup'),
+            child: const Text('إنشاء حساب'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'login'),
+            child: const Text('تسجيل الدخول'),
+          ),
         ],
       ),
     );
     if (!mounted || choice == null) return;
     final page = choice == 'signup' ? const SignupPage() : const LoginPage();
-    await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => page));
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(builder: (_) => page),
+    );
   }
 
   void _clearRouteVisuals() {
@@ -420,66 +725,78 @@ Future<void> _initializeHomeVoiceAndLocation() async {
     _routeDurationLabel = '';
     _routeStartLocation = null;
   }
-Future<void> _speakGuidance(String message, {bool force = false}) async {
-  if (!_voiceGuidanceEnabled && !force) return;
-  final clean = message.trim();
-  if (clean.isEmpty || !mounted) return;
 
-  setState(() {
-    _currentInstructionText = clean;
-    _isSpeakingGuidance = true;
-  });
-  try {
-    await VoiceFeedbackService.instance.speak(clean);
-  } finally {
-    if (mounted) setState(() => _isSpeakingGuidance = false);
-  }
-}
+  Future<void> _speakGuidance(String message, {bool force = false}) async {
+    if (!_voiceGuidanceEnabled && !force) return;
+    final clean = message.trim();
+    if (clean.isEmpty || !mounted) return;
 
-double _bearingBetween(LatLng from, LatLng to) {
-  final lat1 = from.latitude * math.pi / 180.0;
-  final lat2 = to.latitude * math.pi / 180.0;
-  final dLng = (to.longitude - from.longitude) * math.pi / 180.0;
-  final y = math.sin(dLng) * math.cos(lat2);
-  final x = math.cos(lat1) * math.sin(lat2) -
-      math.sin(lat1) * math.cos(lat2) * math.cos(dLng);
-  return (math.atan2(y, x) * 180.0 / math.pi + 360.0) % 360.0;
-}
-
-List<dynamic> _extractTurns(List<LatLng> points) {
-  if (points.length < 3) return [];
-  final steps = <dynamic>[];
-  for (var i = 1; i < points.length - 1; i++) {
-    final dist = Geolocator.distanceBetween(
-      points[i - 1].latitude,
-      points[i - 1].longitude,
-      points[i].latitude,
-      points[i].longitude,
-    );
-    if (dist < 12) continue;
-
-    final b1 = _bearingBetween(points[i - 1], points[i]);
-    final b2 = _bearingBetween(points[i], points[i + 1]);
-    final angle = ((b2 - b1 + 540.0) % 360.0) - 180.0;
-
-    String? spoken;
-    if (angle >= 30 && angle <= 150) {
-      spoken = 'اتجه يمينًا';
-    } else if (angle <= -30 && angle >= -150) {
-      spoken = 'اتجه يسارًا';
-    }
-
-    if (spoken != null) {
-      steps.add({
-        'point': points[i],
-        'spoken': spoken,
-        'warned': false,
-        'done': false,
-      });
+    _speakingCount++;
+    setState(() {
+      _currentInstructionText = clean;
+      _isSpeakingGuidance = true;
+    });
+    try {
+      await VoiceFeedbackService.instance.speak(clean);
+    } catch (error) {
+      // A failed TTS request must never break the flow or navigation.
+      debugPrint('Voice guidance failed: $error');
+    } finally {
+      _speakingCount = math.max(0, _speakingCount - 1);
+      if (mounted) {
+        setState(() => _isSpeakingGuidance = _speakingCount > 0);
+      }
     }
   }
-  return steps;
-}
+
+  double _bearingBetween(LatLng from, LatLng to) {
+    final lat1 = from.latitude * math.pi / 180.0;
+    final lat2 = to.latitude * math.pi / 180.0;
+    final dLng = (to.longitude - from.longitude) * math.pi / 180.0;
+    final y = math.sin(dLng) * math.cos(lat2);
+    final x = math.cos(lat1) * math.sin(lat2) -
+        math.sin(lat1) * math.cos(lat2) * math.cos(dLng);
+    return (math.atan2(y, x) * 180.0 / math.pi + 360.0) % 360.0;
+  }
+
+  List<dynamic> _extractTurns(List<LatLng> points) {
+    if (points.length < 3) return [];
+    final steps = <dynamic>[];
+    for (var i = 1; i < points.length - 1; i++) {
+      final dist = Geolocator.distanceBetween(
+        points[i - 1].latitude,
+        points[i - 1].longitude,
+        points[i].latitude,
+        points[i].longitude,
+      );
+      if (dist < 12) continue;
+
+      final b1 = _bearingBetween(points[i - 1], points[i]);
+      final b2 = _bearingBetween(points[i], points[i + 1]);
+      final angle = ((b2 - b1 + 540.0) % 360.0) - 180.0;
+
+      String? spoken;
+      if (angle >= 30 && angle <= 150) {
+        spoken = 'اتجه يمينًا';
+      } else if (angle <= -30 && angle >= -150) {
+        spoken = 'اتجه يسارًا';
+      }
+
+      if (spoken != null) {
+        steps.add({
+          'point': points[i],
+          'spoken': spoken,
+          'warned': false,
+          'done': false,
+        });
+      }
+    }
+    return steps;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Place search
+  // ---------------------------------------------------------------------------
 
   void _onStartSearchChanged(String value) {
     if (_isNavigating) return;
@@ -526,118 +843,88 @@ List<dynamic> _extractTurns(List<LatLng> points) {
 
     _searchDebounce = Timer(
       const Duration(milliseconds: 350),
-      () => _searchPlaces(query, isStart: isStart, requestId: requestId),
+      () => _searchPlaces(query, requestId: requestId),
     );
   }
 
-  Future<void> _searchPlaces(
-    String query, {
-    required bool isStart,
-    required int requestId,
-  }) async {
-    try {
-   final anchor = _selectedStartLocation ?? _currentLocation;
-print('Anchor: $anchor');
-  final queryParams = <String, String>{
-    'text': query,
-    'lang': 'ar',
-    'filter': 'countrycode:sa',
-    'format': 'geojson',
-    'limit': '8',
-    'apiKey': _geoapifyApiKey.trim(),
-  };
-  if (anchor != null) {
-    queryParams['bias'] = 'proximity:${anchor.longitude},${anchor.latitude}';
-  }
-  final uri = Uri.https(
-    'api.geoapify.com',
-    '/v1/geocode/autocomplete',
-    queryParams,
-  );
+  /// Calls Geoapify and returns the cleaned, distance-sorted results.
+  /// Throws [_PlaceSearchException] for API errors and other exceptions
+  /// for connection problems.
+  Future<List<Map<String, dynamic>>> _fetchPlaces(String query) async {
+    final anchor = _selectedStartLocation ?? _currentLocation;
+    final queryParams = <String, String>{
+      'text': query,
+      'lang': 'ar',
+      'filter': 'countrycode:sa',
+      'format': 'geojson',
+      'limit': '8',
+      'apiKey': _geoapifyApiKey.trim(),
+    };
+    if (anchor != null) {
+      queryParams['bias'] = 'proximity:${anchor.longitude},${anchor.latitude}';
+    }
+    final uri = Uri.https(
+      'api.geoapify.com',
+      '/v1/geocode/autocomplete',
+      queryParams,
+    );
 
-      final response = await http.get(uri);
-      final decoded = jsonDecode(response.body);
-      final data = decoded is Map<String, dynamic>
-          ? decoded
-          : <String, dynamic>{};
+    final response = await http.get(uri).timeout(const Duration(seconds: 12));
+    final decoded = jsonDecode(response.body);
+    final data =
+        decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+
+    if (response.statusCode != 200) {
+      throw _PlaceSearchException(
+        _geoapifyErrorMessage(response.statusCode, data),
+      );
+    }
+
+    final features = data['features'] as List<dynamic>? ?? [];
+    final results = <Map<String, dynamic>>[];
+    for (final item in features) {
+      if (item is! Map) continue;
+      final feature = Map<String, dynamic>.from(item);
+      final propertiesRaw = feature['properties'];
+      if (propertiesRaw is! Map) continue;
+      final properties = Map<String, dynamic>.from(propertiesRaw);
+      final geometryRaw = feature['geometry'];
+      if (geometryRaw is Map && geometryRaw['coordinates'] is List) {
+        final coordinates = geometryRaw['coordinates'] as List;
+        if (coordinates.length >= 2) {
+          properties['lon'] ??= coordinates[0];
+          properties['lat'] ??= coordinates[1];
+        }
+      }
+      if (properties['lat'] is num &&
+          properties['lon'] is num &&
+          properties['place_id'] != null) {
+        results.add(properties);
+      }
+    }
+
+    final sortFrom = _selectedStartLocation;
+    if (sortFrom != null && results.isNotEmpty) {
+      double distanceTo(Map<String, dynamic> place) {
+        return Geolocator.distanceBetween(
+          sortFrom.latitude,
+          sortFrom.longitude,
+          (place['lat'] as num).toDouble(),
+          (place['lon'] as num).toDouble(),
+        );
+      }
+
+      results.sort((a, b) => distanceTo(a).compareTo(distanceTo(b)));
+    }
+
+    return results;
+  }
+
+  Future<void> _searchPlaces(String query, {required int requestId}) async {
+    try {
+      final results = await _fetchPlaces(query);
       if (!mounted || requestId != _searchRequestId) return;
 
-      if (response.statusCode != 200) {
-        setState(() {
-          _predictions = [];
-          _searchMessage = _geoapifyErrorMessage(response.statusCode, data);
-        });
-        return;
-      }
-
-      final features = data['features'] as List<dynamic>? ?? [];
-      final results = <Map<String, dynamic>>[];
-      for (final item in features) {
-        if (item is! Map) continue;
-        final feature = Map<String, dynamic>.from(item);
-        final propertiesRaw = feature['properties'];
-        if (propertiesRaw is! Map) continue;
-        final properties = Map<String, dynamic>.from(propertiesRaw);
-        final geometryRaw = feature['geometry'];
-        if (geometryRaw is Map && geometryRaw['coordinates'] is List) {
-          final coordinates = geometryRaw['coordinates'] as List;
-          if (coordinates.length >= 2) {
-            properties['lon'] ??= coordinates[0];
-            properties['lat'] ??= coordinates[1];
-          }
-        }
-        if (properties['lat'] is num &&
-            properties['lon'] is num &&
-            properties['place_id'] != null) {
-          results.add(properties);
-        }
-      }
-if (_selectedStartLocation != null && results.isNotEmpty) {
-      results.sort((a, b) {
-        final distA = Geolocator.distanceBetween(
-          _selectedStartLocation!.latitude,
-          _selectedStartLocation!.longitude,
-          (a['lat'] as num).toDouble(),
-          (a['lon'] as num).toDouble(),
-        );
-        final distB = Geolocator.distanceBetween(
-          _selectedStartLocation!.latitude,
-          _selectedStartLocation!.longitude,
-          (b['lat'] as num).toDouble(),
-          (b['lon'] as num).toDouble(),
-        );
-        return distA.compareTo(distB);
-      });
-    }
-    if (_fromVoiceSearch && !isStart && results.isNotEmpty) {
-      _fromVoiceSearch = false;
-      final nearest = results.first;
-      final chosenName = _placeName(nearest);
-      _pendingVoiceDestination = nearest;
-      _awaitingDestinationConfirmation = true;
-
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (!mounted) return;
-        await VoiceFeedbackService.instance.speak(
-          'أقرب نتيجة هي $chosenName. هل هذه الوجهة؟ قل نعم أو لا.',
-        );
-        if (!mounted || !_awaitingDestinationConfirmation) return;
-        setState(() => _isListening = true);
-        await SpeechRecognitionService.instance.startListening(
-          onResult: (replyText) {
-            _handleVoiceConfirmationReply(replyText);
-          },
-          onStatus: (status) {
-            if (!mounted) return;
-            setState(() => _isListening = status == 'listening');
-          },
-          onError: (_) {
-            if (!mounted) return;
-            setState(() => _isListening = false);
-          },
-        );
-      });
-    }
       setState(() {
         _predictions = results;
         _searchMessage = results.isEmpty
@@ -649,8 +936,9 @@ if (_selectedStartLocation != null && results.isNotEmpty) {
       debugPrint('Geoapify place search failed: $error');
       setState(() {
         _predictions = [];
-        _searchMessage =
-            'تعذر الاتصال بخدمة البحث. تحقق من الإنترنت وحاول مجددًا.';
+        _searchMessage = error is _PlaceSearchException
+            ? error.message
+            : 'تعذر الاتصال بخدمة البحث. تحقق من الإنترنت وحاول مجددًا.';
       });
     }
   }
@@ -781,6 +1069,10 @@ if (_selectedStartLocation != null && results.isNotEmpty) {
     _showMessage('سيُستخدم موقعك الحالي كنقطة بداية.');
   }
 
+  // ---------------------------------------------------------------------------
+  // Route calculation
+  // ---------------------------------------------------------------------------
+
   Future<void> _calculateAndDrawRoute() async {
     if (_isNavigating) {
       _showMessage('أنهِ الرحلة الحالية قبل التخطيط لرحلة جديدة.');
@@ -816,6 +1108,12 @@ if (_selectedStartLocation != null && results.isNotEmpty) {
         'تعذر تحديد نقطة البداية. فعّل إذن الموقع أو اختر نقطة بداية على الخريطة.',
         isError: true,
       );
+      unawaited(
+        _speakGuidance(
+          'تعذر تحديد نقطة البداية. فعّل خدمة الموقع أو اختر نقطة بداية.',
+          force: true,
+        ),
+      );
       return;
     }
     final LatLng startLocation = start;
@@ -834,15 +1132,22 @@ if (_selectedStartLocation != null && results.isNotEmpty) {
       if (points.isEmpty) {
         setState(() {
           _clearRouteVisuals();
-          _searchMessage = 'لا يتوفر مسار مشاة بين هاتين النقطتين. جرّب نقطة بداية أو وجهة أخرى.';
+          _isCalculatingRoute = false;
+          _searchMessage =
+              'لا يتوفر مسار مشاة بين هاتين النقطتين. جرّب نقطة بداية أو وجهة أخرى.';
         });
         _showMessage('لا يتوفر مسار مشاة لهذا الاختيار.', isError: true);
+        await _speakGuidance(
+          'لا يتوفر مسار مشاة لهذا الاختيار. جرّب وجهة أخرى.',
+          force: true,
+        );
         return;
       }
 
       final distanceMeters = _calculatePolylineDistance(points);
       _turnSteps = _extractTurns(points);
-_currentInstructionText = 'تم رسم المسار. اضغط بدء الرحلة للتوجيه الصوتي.';
+      _currentInstructionText =
+          'تم رسم المسار. اضغط بدء الرحلة للتوجيه الصوتي.';
 
       // ORSService currently exposes route coordinates only. Estimate walking time
       // from the returned route length at 1.2 m/s until the service returns metadata.
@@ -891,12 +1196,28 @@ _currentInstructionText = 'تم رسم المسار. اضغط بدء الرحل�
         );
       });
       await _fitRouteToCamera(points);
+
+      // Inside the voice flow the summary is spoken together with the
+      // "start the trip?" question, so only announce it here otherwise.
+      if (!_isVoiceFlowRunning) {
+        unawaited(
+          _speakGuidance(
+            'تم رسم المسار. المسافة $_routeDistanceLabel والوقت المتوقع $_routeDurationLabel. اضغط بدء الرحلة.',
+          ),
+        );
+      }
     } catch (error) {
       debugPrint('ORS route request failed: $error');
       if (mounted) {
         _showMessage(
           'تعذر حساب المسار. تحقق من اتصال الإنترنت وإعدادات ORS.',
           isError: true,
+        );
+        unawaited(
+          _speakGuidance(
+            'تعذر حساب المسار. تحقق من اتصال الإنترنت وحاول مجددًا.',
+            force: true,
+          ),
         );
       }
     } finally {
@@ -964,6 +1285,10 @@ _currentInstructionText = 'تم رسم المسار. اضغط بدء الرحل�
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Trip lifecycle
+  // ---------------------------------------------------------------------------
+
   Future<void> _startTrip() async {
     if (_isNavigating ||
         _routePoints.isEmpty ||
@@ -978,11 +1303,20 @@ _currentInstructionText = 'تم رسم المسار. اضغط بدء الرحل�
         'يجب تفعيل خدمة الموقع والسماح بالوصول إلى الموقع لبدء التنقل.',
         isError: true,
       );
+      unawaited(
+        _speakGuidance(
+          'يجب تفعيل خدمة الموقع لبدء التنقل.',
+          force: true,
+        ),
+      );
       return;
     }
 
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
+      unawaited(
+        _speakGuidance('يلزم تسجيل الدخول لبدء الرحلة.', force: true),
+      );
       await _promptSignIn();
       return;
     }
@@ -1008,6 +1342,11 @@ _currentInstructionText = 'تم رسم المسار. اضغط بدء الرحل�
       });
 
       if (!mounted) return;
+
+      // Rebuild the turn list for EVERY trip: the "warned"/"done" flags of a
+      // previous trip on the same route must not carry over.
+      _turnSteps = _extractTurns(_routePoints);
+
       setState(() {
         _activeSessionId = session.id;
         _isNavigating = true;
@@ -1015,9 +1354,9 @@ _currentInstructionText = 'تم رسم المسار. اضغط بدء الرحل�
         _followUserCamera = true;
       });
       final firstSpoken = _turnSteps.isNotEmpty
-    ? 'بدأت الرحلة. التوجيه التالي: ${_turnSteps.first['spoken']}.'
-    : 'بدأت الرحلة. سر للأمام واتبع المسار.';
-unawaited(_speakGuidance(firstSpoken));
+          ? 'بدأت الرحلة. التوجيه التالي: ${_turnSteps.first['spoken']}.'
+          : 'بدأت الرحلة. سر للأمام واتبع المسار.';
+      unawaited(_speakGuidance(firstSpoken));
       _startLocationTracking();
       _showMessage('بدأت الرحلة. انتبه للتوجيهات واتبع المسار المعروض.');
     } catch (error) {
@@ -1027,30 +1366,61 @@ unawaited(_speakGuidance(firstSpoken));
           'تعذر حفظ الرحلة. تحقق من اتصال الإنترنت وصلاحيات قاعدة البيانات.',
           isError: true,
         );
+        unawaited(
+          _speakGuidance('تعذر بدء الرحلة. تحقق من الاتصال بالإنترنت.',
+              force: true),
+        );
       }
     }
   }
 
   void _startLocationTracking() {
     _positionSubscription?.cancel();
-    _positionSubscription =
-        Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 5,
-          ),
-        ).listen(
-          _handlePositionUpdate,
-          onError: (Object error) {
-            debugPrint('Navigation location stream failed: $error');
-            if (mounted && _isNavigating) {
-              _showMessage(
-                'توقف تحديث الموقع؛ قد تتأثر متابعة الرحلة. تحقق من إذن الموقع.',
-                isError: true,
-              );
-            }
-          },
-        );
+    _positionSubscription = Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 5,
+      ),
+    ).listen(
+      _handlePositionUpdate,
+      onError: (Object error) {
+        debugPrint('Navigation location stream failed: $error');
+        if (mounted && _isNavigating) {
+          const message =
+              'توقف تحديث الموقع؛ قد تتأثر متابعة الرحلة. تحقق من إذن الموقع.';
+          _showMessage(message, isError: true);
+          unawaited(_speakGuidance(message, force: true));
+        }
+      },
+    );
+
+    // Turning the device location off mid-trip does not always raise a stream
+    // error, so listen to the service status as well.
+    _serviceStatusSub?.cancel();
+    _serviceStatusSub = Geolocator.getServiceStatusStream().listen(
+      (status) {
+        if (!mounted || !_isNavigating) return;
+        if (status == ServiceStatus.disabled) {
+          const message = 'تم إيقاف خدمة الموقع. قد تتأثر الملاحة مؤقتًا.';
+          _showMessage(message, isError: true);
+          unawaited(_speakGuidance(message, force: true));
+        } else {
+          const message = 'عادت خدمة الموقع. تستمر الملاحة.';
+          _showMessage(message);
+          unawaited(_speakGuidance(message, force: true));
+        }
+      },
+      onError: (Object error) {
+        debugPrint('Location service status stream failed: $error');
+      },
+    );
+  }
+
+  Future<void> _stopLocationTracking() async {
+    await _positionSubscription?.cancel();
+    _positionSubscription = null;
+    await _serviceStatusSub?.cancel();
+    _serviceStatusSub = null;
   }
 
   void _handlePositionUpdate(Position position) {
@@ -1058,44 +1428,49 @@ unawaited(_speakGuidance(firstSpoken));
     final current = LatLng(position.latitude, position.longitude);
     setState(() => _currentLocation = current);
     if (position.heading >= 0 && position.heading <= 360) {
-  _currentHeading = position.heading;
-}
-if (_isNavigating && _followUserCamera && _mapController != null) {
-  unawaited(
-    _mapController!.animateCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(
-          target: current,
-          zoom: 18,
-          bearing: _currentHeading,
-          tilt: 40,
+      _currentHeading = position.heading;
+    }
+    if (_isNavigating && _followUserCamera && _mapController != null) {
+      _lastAutoCameraMove = DateTime.now();
+      unawaited(
+        _mapController!.animateCamera(
+          CameraUpdate.newCameraPosition(
+            CameraPosition(
+              target: current,
+              zoom: 18,
+              bearing: _currentHeading,
+              tilt: 40,
+            ),
+          ),
         ),
-      ),
-    ),
-  );
-}
-if (_isNavigating && !_isFinishingTrip && !_isSpeakingGuidance) {
-  for (final step in _turnSteps) {
-    final pt = step['point'] as LatLng;
-    final d = Geolocator.distanceBetween(
-      current.latitude,
-      current.longitude,
-      pt.latitude,
-      pt.longitude,
-    );
-    if (step['warned'] == false && d > 15 && d <= 40) {
-      step['warned'] = true;
-      unawaited(_speakGuidance('بعد ${d.round()} متر ${step['spoken']}'));
-      break;
+      );
     }
-    if (step['done'] == false && d <= 15) {
-      step['done'] = true;
-      step['warned'] = true;
-      unawaited(_speakGuidance('الآن ${step['spoken']}'));
-      break;
+    if (_isNavigating && !_isFinishingTrip) {
+      for (final step in _turnSteps) {
+        final pt = step['point'] as LatLng;
+        final d = Geolocator.distanceBetween(
+          current.latitude,
+          current.longitude,
+          pt.latitude,
+          pt.longitude,
+        );
+        // "Now" is urgent: it interrupts any message still playing.
+        if (step['done'] == false && d <= 15) {
+          step['done'] = true;
+          step['warned'] = true;
+          unawaited(_speakGuidance('الآن ${step['spoken']}'));
+          break;
+        }
+        if (step['warned'] == false &&
+            d > 15 &&
+            d <= 40 &&
+            !_isSpeakingGuidance) {
+          step['warned'] = true;
+          unawaited(_speakGuidance('بعد ${d.round()} متر ${step['spoken']}'));
+          break;
+        }
+      }
     }
-  }
-}
 
     if (_isNavigating && !_isFinishingTrip && _selectedDestination != null) {
       final distanceToDestination = Geolocator.distanceBetween(
@@ -1128,12 +1503,11 @@ if (_isNavigating && !_isFinishingTrip && !_isSpeakingGuidance) {
           .collection('navigationSessions')
           .doc(sessionId)
           .update({
-            'endedAt': FieldValue.serverTimestamp(),
-            'status': cancelled ? 'cancelled' : 'completed',
-          });
+        'endedAt': FieldValue.serverTimestamp(),
+        'status': cancelled ? 'cancelled' : 'completed',
+      });
 
-      await _positionSubscription?.cancel();
-      _positionSubscription = null;
+      await _stopLocationTracking();
       if (!mounted) return;
       setState(() {
         _isNavigating = false;
@@ -1141,156 +1515,50 @@ if (_isNavigating && !_isFinishingTrip && !_isSpeakingGuidance) {
         _activeSessionId = null;
       });
 
-      if (reachedDestination) {
-        _showMessage('وصلت إلى الوجهة المحددة. اكتملت الرحلة.');
-      } else if (cancelled) {
-        _showMessage('تم إلغاء الرحلة.');
-      } else {
-        _showMessage('تم إنهاء الرحلة وحفظ وقت الانتهاء.');
-      }
+      final endMessage = reachedDestination
+          ? 'وصلت إلى وجهتك. اكتملت الرحلة.'
+          : cancelled
+              ? 'تم إلغاء الرحلة.'
+              : 'تم إنهاء الرحلة وحفظ وقت الانتهاء.';
+      _showMessage(endMessage);
+      unawaited(_speakGuidance(endMessage, force: true));
     } catch (error) {
       debugPrint('Failed to finish navigation session: $error');
       if (mounted) {
         setState(() => _isFinishingTrip = false);
         _showMessage('تعذر حفظ انتهاء الرحلة. حاول مجددًا.', isError: true);
-      }
-    }
-  }
-
-  Future<void> _startVoiceDestinationSearch() async {
-    if (_isNavigating || _isCalculatingRoute || _isListening) return;
-
-    try {
-      // Give the user a spoken prompt before opening the microphone.
-      await VoiceFeedbackService.instance.speak('تفضل، اذكر اسم الوجهة.');
-
-      if (!mounted) return;
-
-      setState(() {
-        _isListening = true;
-        _searchingForStart = false;
-      });
-
-      final started = await SpeechRecognitionService.instance.startListening(
-        onResult: (recognizedText) {
-          if (!mounted) return;
-
-          final text = recognizedText.trim();
-          if (text.isEmpty) return;
-
-          _destinationController.value = TextEditingValue(
-            text: text,
-            selection: TextSelection.collapsed(offset: text.length),
-          );
-_fromVoiceSearch = true;
-          // Reuse the existing Geoapify search.
-          _onDestinationSearchChanged(text);
-
-          unawaited(
-            VoiceFeedbackService.instance.speak(
-              'تم التعرف على $text. جاري البحث عن الوجهة.',
-            ),
-          );
-        },
-        onStatus: (status) {
-          if (!mounted) return;
-
-          setState(() {
-            _isListening = status == 'listening';
-          });
-        },
-        onError: (message) {
-          debugPrint('Speech recognition error: $message');
-
-          if (!mounted) return;
-
-          setState(() => _isListening = false);
-
-          _showMessage(
-            'تعذر التعرف على الكلام. حاول مرة أخرى أو اكتب الوجهة.',
-            isError: true,
-          );
-
-          unawaited(
-            VoiceFeedbackService.instance.speak(
-              'تعذر التعرف على الكلام. حاول مرة أخرى.',
-            ),
-          );
-        },
-      );
-
-      if (!started && mounted) {
-        setState(() => _isListening = false);
-
-        _showMessage(
-          'خدمة التعرف على الكلام غير متاحة. يمكنك كتابة الوجهة.',
-          isError: true,
+        unawaited(
+          _speakGuidance('تعذر حفظ انتهاء الرحلة. حاول مجددًا.', force: true),
         );
       }
-    } catch (error) {
-      debugPrint('Unable to start voice destination search: $error');
-
-      if (!mounted) return;
-
-      setState(() => _isListening = false);
-
-      _showMessage('تعذر تشغيل البحث الصوتي. حاول مرة أخرى.', isError: true);
     }
   }
-void _handleVoiceConfirmationReply(String rawReply) {
-    if (!_awaitingDestinationConfirmation || _pendingVoiceDestination == null) {
+
+  /// Mic button: starts the guided voice flow at the destination step.
+  Future<void> _startVoiceDestinationSearch() async {
+    if (_isNavigating ||
+        _isCalculatingRoute ||
+        _isListening ||
+        _isVoiceFlowRunning) {
       return;
     }
 
-    final reply = rawReply.trim().toLowerCase();
-    final isYes = reply.contains('نعم') ||
-        reply.contains('ايه') ||
-        reply.contains('ايوه') ||
-        reply.contains('أيوه') ||
-        reply.contains('صح') ||
-        reply.contains('تمام') ||
-        reply.contains('موافق') ||
-        reply.contains('yes');
-
-    final isNo = reply.contains('لا') ||
-        reply.contains('لأ') ||
-        reply.contains('مو') ||
-        reply.contains('غلط') ||
-        reply.contains('no');
-
-    final candidate = _pendingVoiceDestination!;
-    _awaitingDestinationConfirmation = false;
-    _pendingVoiceDestination = null;
-
-    if (isYes) {
-      _selectPrediction(candidate);
-      unawaited(
-        VoiceFeedbackService.instance.speak('تم اختيار الوجهة.'),
-      );
-    } else if (isNo) {
-      setState(() {
-        _selectedDestination = null;
-        _destinationController.clear();
-        _predictions = [];
-      });
-      unawaited(
-        VoiceFeedbackService.instance.speak('اذكر الوجهة مجدداً.'),
-      );
-      Future.delayed(const Duration(milliseconds: 1100), () {
-        if (mounted) {
-          unawaited(_startVoiceDestinationSearch());
-        }
-      });
-    } else {
-      _pendingVoiceDestination = candidate;
-      _awaitingDestinationConfirmation = true;
-      unawaited(
-        VoiceFeedbackService.instance.speak(
-          'لم أفهم بوضوح. هل هذه الوجهة؟ قل نعم أو لا.',
-        ),
-      );
+    _isVoiceFlowRunning = true;
+    _voiceFlowCancelled = false;
+    _voiceFailedAttempts = 0;
+    try {
+      await _promptAndListenForDestination();
+    } catch (error) {
+      debugPrint('Unable to run voice destination search: $error');
+      if (mounted) {
+        setState(() => _isListening = false);
+        _showMessage('تعذر تشغيل البحث الصوتي. حاول مرة أخرى.', isError: true);
+      }
+    } finally {
+      _isVoiceFlowRunning = false;
     }
   }
+
   String _geoapifyErrorMessage(int statusCode, Map<String, dynamic> data) {
     if (statusCode == 401 || statusCode == 403) {
       return 'مفتاح خدمة البحث غير صالح أو لا يسمح بهذا الطلب.';
@@ -1334,43 +1602,83 @@ void _handleVoiceConfirmationReply(String rawReply) {
     );
     if (shouldCancel == true) await _finishTrip(cancelled: true);
   }
-Future<void> _saveFavoriteLocation() async {
-  if (_selectedDestination == null) {
-    _showMessage(
-      'اختر وجهة أولاً',
-      isError: true,
-    );
-    return;
+
+  Future<void> _saveFavoriteLocation() async {
+    if (_selectedDestination == null) {
+      _showMessage('اختر وجهة أولاً', isError: true);
+      return;
+    }
+
+    if (FirebaseAuth.instance.currentUser == null) {
+      await _promptSignIn();
+      return;
+    }
+
+    try {
+      await _favoriteService.addFavorite(
+        placeName: _destinationController.text.trim(),
+        address:
+            _selectedDestinationAddress ?? _destinationController.text.trim(),
+        latitude: _selectedDestination!.latitude,
+        longitude: _selectedDestination!.longitude,
+      );
+
+      _showMessage('تمت إضافة الموقع إلى المفضلة');
+    } catch (e) {
+      _showMessage('فشل حفظ الموقع في المفضلة', isError: true);
+    }
   }
 
-  if (FirebaseAuth.instance.currentUser == null) {
-    await _promptSignIn();
-    return;
+  Future<void> _applyFavoriteResult(Map<dynamic, dynamic> result) async {
+    final latitude = result['latitude'];
+    final longitude = result['longitude'];
+    if (latitude is! num || longitude is! num) return;
+
+    final destination = LatLng(latitude.toDouble(), longitude.toDouble());
+    final name = result['name']?.toString() ?? 'الوجهة';
+
+    setState(() {
+      _searchingForStart = false;
+      _destinationController.text = name;
+      _selectedDestinationAddress = result['address']?.toString();
+      _selectedDestination = destination;
+      _predictions = [];
+      _searchMessage = null;
+      _clearRouteVisuals();
+
+      _markers.removeWhere(
+        (marker) => marker.markerId.value == 'destination_marker',
+      );
+
+      _markers.add(
+        Marker(
+          markerId: const MarkerId('destination_marker'),
+          position: destination,
+          infoWindow: InfoWindow(title: name),
+          icon: BitmapDescriptor.defaultMarkerWithHue(
+            BitmapDescriptor.hueRed,
+          ),
+        ),
+      );
+    });
+
+    await _mapController?.animateCamera(
+      CameraUpdate.newLatLngZoom(destination, 16),
+    );
   }
 
-  try {
-    await _favoriteService.addFavorite(
-      placeName: _destinationController.text.trim(),
-      address: _selectedDestinationAddress ?? _destinationController.text.trim(),
-      latitude: _selectedDestination!.latitude,
-      longitude: _selectedDestination!.longitude,
-    );
-
-    _showMessage(
-      'تمت إضافة الموقع إلى المفضلة',
-    );
-  } catch (e) {
-    _showMessage(
-      'فشل حفظ الموقع في المفضلة',
-      isError: true,
-    );
-  }
-}
   @override
   void dispose() {
+    _voiceFlowCancelled = true;
+    final pendingCapture = _captureCompleter;
+    if (pendingCapture != null && !pendingCapture.isCompleted) {
+      pendingCapture.complete('');
+    }
     _searchDebounce?.cancel();
     _positionSubscription?.cancel();
-    unawaited(SpeechRecognitionService.instance.stopListening());
+    _serviceStatusSub?.cancel();
+    unawaited(SpeechRecognitionService.instance.cancelListening());
+    unawaited(VoiceFeedbackService.instance.stop());
     _startController.dispose();
     _destinationController.dispose();
     _mapController?.dispose();
@@ -1381,6 +1689,7 @@ Future<void> _saveFavoriteLocation() async {
   Widget build(BuildContext context) {
     final showSearchPanel =
         _predictions.isNotEmpty || _searchMessage != null || _isSelectingPlace;
+    final voiceBusy = _isListening || _isVoiceFlowRunning;
 
     return Scaffold(
       appBar: AppBar(
@@ -1394,9 +1703,13 @@ Future<void> _saveFavoriteLocation() async {
               return IconButton(
                 tooltip: signedIn ? 'الحساب' : 'تسجيل الدخول أو إنشاء حساب',
                 icon: Icon(signedIn ? Icons.account_circle : Icons.login),
-                onPressed: () => Navigator.push(context, MaterialPageRoute<void>(
-                  builder: (_) => signedIn ? const ProfilePage() : const LoginPage(),
-                )),
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) =>
+                        signedIn ? const ProfilePage() : const LoginPage(),
+                  ),
+                ),
               );
             },
           ),
@@ -1424,32 +1737,41 @@ Future<void> _saveFavoriteLocation() async {
               markers: _markers,
               polylines: _polylines,
               onCameraMoveStarted: () {
-  if (_isNavigating && _followUserCamera) {
-    setState(() => _followUserCamera = false);
-  }
-},
+                // Ignore camera moves we started ourselves; only a real
+                // user gesture should stop the follow mode.
+                final movedByApp = DateTime.now()
+                        .difference(_lastAutoCameraMove) <
+                    const Duration(seconds: 2);
+                if (_isNavigating && _followUserCamera && !movedByApp) {
+                  setState(() => _followUserCamera = false);
+                }
+              },
               onLongPress: _chooseStartOnMap,
               compassEnabled: true,
               mapToolbarEnabled: false,
             ),
             if (_isNavigating && _currentInstructionText.isNotEmpty)
-  Positioned(
-    top: 135,
-    left: 12,
-    right: 12,
-    child: Material(
-      elevation: 4,
-      borderRadius: BorderRadius.circular(10),
-      color: const Color(0xFF155EEF),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: Text(
-          _currentInstructionText,
-          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-        ),
-      ),
-    ),
-  ),
+              Positioned(
+                top: 135,
+                left: 12,
+                right: 12,
+                child: Material(
+                  elevation: 4,
+                  borderRadius: BorderRadius.circular(10),
+                  color: const Color(0xFF155EEF),
+                  child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Text(
+                      _currentInstructionText,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             Positioned(
               top: 12,
               left: 12,
@@ -1521,17 +1843,11 @@ Future<void> _saveFavoriteLocation() async {
                         hintText: 'ابحث عن الوجهة أو استخدم الصوت',
                         prefixIcon: const Icon(Icons.search),
                         suffixIcon: IconButton(
-                          tooltip: _isListening
+                          tooltip: voiceBusy
                               ? 'إيقاف الاستماع'
                               : 'البحث الصوتي عن الوجهة',
-                          onPressed: _isListening
-                              ? () async {
-                                  await SpeechRecognitionService.instance
-                                      .stopListening();
-                                  if (mounted) {
-                                    setState(() => _isListening = false);
-                                  }
-                                }
+                          onPressed: voiceBusy
+                              ? _cancelVoiceFlow
                               : _startVoiceDestinationSearch,
                           icon: Icon(_isListening ? Icons.mic : Icons.mic_none),
                           color: _isListening ? Colors.red : null,
@@ -1562,50 +1878,52 @@ Future<void> _saveFavoriteLocation() async {
                           child: Center(child: CircularProgressIndicator()),
                         )
                       : _searchMessage != null
-                      ? Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Text(
-                            _searchMessage!,
-                            textAlign: TextAlign.center,
-                          ),
-                        )
-                      : ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 240),
-                          child: ListView.separated(
-                            padding: EdgeInsets.zero,
-                            shrinkWrap: true,
-                            itemCount: _predictions.length,
-                            separatorBuilder: (context, index) =>
-                                const Divider(height: 1),
-                            itemBuilder: (context, index) {
-                              final place = _predictions[index];
-                              final formatted = place['formatted']?.toString();
-                              return ListTile(
-                                leading: Icon(
-                                  _searchingForStart
-                                      ? Icons.trip_origin
-                                      : Icons.place,
-                                  color: _searchingForStart
-                                      ? Colors.green
-                                      : Colors.red,
-                                ),
-                                title: Text(
-                                  _placeName(place),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                subtitle: formatted == null || formatted.isEmpty
-                                    ? null
-                                    : Text(
-                                        formatted,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                onTap: () => _selectPrediction(place),
-                              );
-                            },
-                          ),
-                        ),
+                          ? Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Text(
+                                _searchMessage!,
+                                textAlign: TextAlign.center,
+                              ),
+                            )
+                          : ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 240),
+                              child: ListView.separated(
+                                padding: EdgeInsets.zero,
+                                shrinkWrap: true,
+                                itemCount: _predictions.length,
+                                separatorBuilder: (context, index) =>
+                                    const Divider(height: 1),
+                                itemBuilder: (context, index) {
+                                  final place = _predictions[index];
+                                  final formatted =
+                                      place['formatted']?.toString();
+                                  return ListTile(
+                                    leading: Icon(
+                                      _searchingForStart
+                                          ? Icons.trip_origin
+                                          : Icons.place,
+                                      color: _searchingForStart
+                                          ? Colors.green
+                                          : Colors.red,
+                                    ),
+                                    title: Text(
+                                      _placeName(place),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    subtitle:
+                                        formatted == null || formatted.isEmpty
+                                            ? null
+                                            : Text(
+                                                formatted,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                    onTap: () => _selectPrediction(place),
+                                  );
+                                },
+                              ),
+                            ),
                 ),
               ),
             if (!_isNavigating &&
@@ -1614,48 +1932,42 @@ Future<void> _saveFavoriteLocation() async {
               Positioned(
                 left: 12,
                 right: 12,
-                bottom: _routePoints.isEmpty ? 20 : 108,
+                bottom: 20,
                 child: Column(
-  mainAxisSize: MainAxisSize.min,
-  children: [
-
-    SizedBox(
-      width: double.infinity,
-      child: OutlinedButton.icon(
-        onPressed: _saveFavoriteLocation,
-        icon: const Icon(Icons.favorite),
-        label: const Text(
-          'حفظ في المفضلة',
-        ),
-      ),
-    ),
-
-    const SizedBox(height: 8),
-
-    SizedBox(
-      width: double.infinity,
-      child: FilledButton.icon(
-        onPressed: _isCalculatingRoute
-            ? null
-            : _calculateAndDrawRoute,
-        icon: _isCalculatingRoute
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _saveFavoriteLocation,
+                        icon: const Icon(Icons.favorite),
+                        label: const Text('حفظ في المفضلة'),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed:
+                            _isCalculatingRoute ? null : _calculateAndDrawRoute,
+                        icon: _isCalculatingRoute
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.alt_route),
+                        label: Text(
+                          _isCalculatingRoute
+                              ? 'جارٍ حساب المسار...'
+                              : 'احسب مسار المشاة',
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              )
-            : const Icon(Icons.alt_route),
-        label: Text(
-          _isCalculatingRoute
-              ? 'جارٍ حساب المسار...'
-              : 'احسب مسار المشاة',
-        ),
-      ),
-    ),
-  ],
-),
               ),
             if (_routePoints.isNotEmpty)
               Positioned(
@@ -1746,9 +2058,11 @@ Future<void> _saveFavoriteLocation() async {
       bottomNavigationBar: AppBottomNavigation(
         currentIndex: 1,
         isSignedIn: FirebaseAuth.instance.currentUser != null,
-        onTap: (index) async{
+        onTap: (index) async {
+          final signedIn = FirebaseAuth.instance.currentUser != null;
+
           if (index == 3) {
-            if (FirebaseAuth.instance.currentUser == null) {
+            if (!signedIn) {
               Navigator.push(
                 context,
                 MaterialPageRoute<void>(
@@ -1758,16 +2072,19 @@ Future<void> _saveFavoriteLocation() async {
                 ),
               );
             } else {
-              Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const ProfilePage()));
+              Navigator.push(
+                context,
+                MaterialPageRoute<void>(builder: (_) => const ProfilePage()),
+              );
             }
           } else if (index == 0) {
-            if (FirebaseAuth.instance.currentUser == null) {
+            if (!signedIn) {
               _promptSignIn();
             } else {
               showLogoutDialog(context);
             }
           } else if (index == 2) {
-            if (FirebaseAuth.instance.currentUser == null) {
+            if (!signedIn) {
               Navigator.push(
                 context,
                 MaterialPageRoute<void>(
@@ -1776,86 +2093,19 @@ Future<void> _saveFavoriteLocation() async {
                   ),
                 ),
               );
-          } else {
-                  final result = await Navigator.push(
-                 context,
-                 MaterialPageRoute(
-                 builder: (_) => const FavoritePage(),
-      ),
-    );
-
-    if (result != null) {
-  final destination = LatLng(
-    result['latitude'],
-    result['longitude'],
-  );
-
-  setState(() {
-    _destinationController.text = result['name'];
-    _selectedDestinationAddress = result['address']?.toString();
-
-    _selectedDestination = destination;
-
-    _markers.removeWhere(
-      (marker) =>
-          marker.markerId.value == 'destination_marker',
-    );
-
-    _markers.add(
-      Marker(
-        markerId: const MarkerId('destination_marker'),
-        position: destination,
-        infoWindow: InfoWindow(
-          title: result['name'],
-        ),
-        icon: BitmapDescriptor.defaultMarkerWithHue(
-          BitmapDescriptor.hueRed,
-        ),
-      ),
-    );
-  });
-
-  await _mapController?.animateCamera(
-    CameraUpdate.newLatLngZoom(
-      destination,
-      16,
-    ),
-  );
-}
-  }
-  Future<void> _saveFavoriteLocation() async {
-  if (_selectedDestination == null) {
-    _showMessage(
-      'اختر وجهة أولاً',
-      isError: true,
-    );
-    return;
-  }
-
-  if (FirebaseAuth.instance.currentUser == null) {
-    await _promptSignIn();
-    return;
-  }
-
-  try {
-    await _favoriteService.addFavorite(
-      placeName: _destinationController.text.trim(),
-      address: _selectedDestinationAddress ?? _destinationController.text.trim(),
-      latitude: _selectedDestination!.latitude,
-      longitude: _selectedDestination!.longitude,
-    );
-
-    _showMessage(
-      'تمت إضافة الموقع إلى المفضلة',
-    );
-  } catch (e) {
-    _showMessage(
-      'فشلت إضافة الموقع إلى المفضلة',
-      isError: true,
-    );
-  }
-}
-}
+            } else {
+              final dynamic result = await Navigator.push(
+                context,
+                MaterialPageRoute<dynamic>(
+                  builder: (_) => const FavoritePage(),
+                ),
+              );
+              if (!mounted) return;
+              if (result is Map) {
+                await _applyFavoriteResult(result);
+              }
+            }
+          }
         },
       ),
     );

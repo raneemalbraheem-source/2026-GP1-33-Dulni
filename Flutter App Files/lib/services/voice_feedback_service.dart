@@ -1,4 +1,3 @@
-
 import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -30,6 +29,10 @@ class VoiceFeedbackService {
 
   Completer<void>? _playbackCompleter;
 
+  // Safety net: if the player never reports completion, do not freeze
+  // the voice flow forever.
+  static const Duration _maxPlaybackWait = Duration(seconds: 30);
+
   String get voicePersona => _voicePersona;
   bool get isSpeaking => _isSpeaking;
 
@@ -47,6 +50,7 @@ class VoiceFeedbackService {
 
     await _player.setReleaseMode(ReleaseMode.stop);
 
+    await _completionSubscription?.cancel();
     _completionSubscription =
         _player.onPlayerComplete.listen((_) {
       _isSpeaking = false;
@@ -63,8 +67,10 @@ class VoiceFeedbackService {
       try {
         final preferences = await VoicePreferencesService().load();
         if (!_preferencesLoaded) {
-          _voicePersona = preferences.voicePersona;
-          _speechRate = preferences.speechRate;
+          _applyLoadedPreferences(
+            preferences.voicePersona,
+            preferences.speechRate,
+          );
         }
       } catch (error) {
         // Guest users and offline sessions keep the safe defaults.
@@ -74,6 +80,33 @@ class VoiceFeedbackService {
       }
     }
     _initialized = true;
+  }
+
+  /// Re-reads the saved preferences of the CURRENT user.
+  /// Call it when the screen opens so a different account (or a guest)
+  /// never inherits the previous user's voice settings.
+  Future<void> reloadPreferences() async {
+    try {
+      final preferences = await VoicePreferencesService().load();
+      _applyLoadedPreferences(
+        preferences.voicePersona,
+        preferences.speechRate,
+      );
+    } catch (error) {
+      debugPrint('Voice preferences unavailable; using defaults: $error');
+      _voicePersona = 'sara';
+      _speechRate = 1.0;
+    } finally {
+      _preferencesLoaded = true;
+    }
+  }
+
+  // Stored values are validated here: speak() throws on an unknown persona or
+  // an out-of-range rate, which would silently mute all guidance.
+  void _applyLoadedPreferences(String persona, double rate) {
+    _voicePersona =
+        (persona == 'sara' || persona == 'abdulaziz') ? persona : 'sara';
+    _speechRate = rate.isNaN ? 1.0 : rate.clamp(0.3, 1.0).toDouble();
   }
 
   void setVoicePersona(String persona) {
@@ -153,7 +186,12 @@ class VoiceFeedbackService {
         }
       }
 
-      await completer.future;
+      await completer.future.timeout(
+        _maxPlaybackWait,
+        onTimeout: () {
+          debugPrint('TTS playback wait timed out.');
+        },
+      );
     } catch (error, stackTrace) {
       if (requestId == _generationId && !_disposed) {
         _isSpeaking = false;

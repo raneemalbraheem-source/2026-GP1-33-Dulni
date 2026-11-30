@@ -1,4 +1,3 @@
-
 import 'dart:async';
 
 import 'package:azure_speech_services/azure_speech_services.dart';
@@ -40,6 +39,15 @@ class SpeechRecognitionService {
   String? _lastError;
   String? _latestPartialText;
   bool _useLastPartialOnStop = false;
+
+  // Used to stop the same sentence from being delivered twice
+  // (once as a partial fallback, then again as the final result).
+  String? _lastDeliveredKey;
+  DateTime? _lastDeliveredAt;
+  static const Duration _duplicateWindow = Duration(seconds: 5);
+
+  // Stream-driven "notListening" is reported once per session.
+  bool _streamStatusReportedStop = false;
 
   String? _cachedToken;
   String? _cachedRegion;
@@ -112,21 +120,34 @@ class SpeechRecognitionService {
     String? localeId,
     bool useLastPartialOnStop = false,
   }) async {
-    await initialize(onStatus: onStatus, onError: onError);
-
-    if (isListening || _isStarting) {
+    // A start request is already in progress.
+    if (_isStarting) {
       return false;
     }
 
     _isStarting = true;
-    _activeResultCallback = onResult;
-    _lastFinalizedCount = 0;
-    _lastError = null;
-    _latestPartialText = null;
-    _useLastPartialOnStop = useLastPartialOnStop;
-    _clearPendingResults();
 
     try {
+      // A previous session (still running, or ended by the server but not
+      // cleaned up) must be released first. Before, a second request while
+      // listening silently returned false and the old callback kept
+      // receiving the new answers.
+      if (_azure != null) {
+        await _disposeAzure();
+      }
+
+      await initialize(onStatus: onStatus, onError: onError);
+
+      _activeResultCallback = onResult;
+      _lastFinalizedCount = 0;
+      _lastError = null;
+      _latestPartialText = null;
+      _useLastPartialOnStop = useLastPartialOnStop;
+      _lastDeliveredKey = null;
+      _lastDeliveredAt = null;
+      _streamStatusReportedStop = false;
+      _clearPendingResults();
+
       final credentials = await _getAzureCredentials();
 
       final language = _normalizeLocale(localeId);
@@ -144,21 +165,21 @@ class SpeechRecognitionService {
       _azure = azure;
 
       _subscription = azure.transcription.stream.listen(
-      _handleTranscriptionState,
-      onError: (error, stackTrace) {
-        debugPrint('Azure STT stream error: $error');
-        debugPrintStack(stackTrace: stackTrace);
+        _handleTranscriptionState,
+        onError: (error, stackTrace) {
+          debugPrint('Azure STT stream error: $error');
+          debugPrintStack(stackTrace: stackTrace);
 
-        _lastError = error.toString();
+          _lastError = error.toString();
 
-        _onError?.call(
-          'Speech recognition connection failed.',
-        );
-      },
-      onDone: () {
-        debugPrint('Azure STT stream closed.');
-      },
-    );
+          _onError?.call(
+            'Speech recognition connection failed.',
+          );
+        },
+        onDone: () {
+          debugPrint('Azure STT stream closed.');
+        },
+      );
 
       await azure.startListening();
 
@@ -232,7 +253,11 @@ class SpeechRecognitionService {
       }
     }
 
-    if (!state.isListening && !_isStarting) {
+    if (state.isListening) {
+      _streamStatusReportedStop = false;
+    } else if (!_isStarting && !_streamStatusReportedStop) {
+      // Report the stop once instead of on every transcription update.
+      _streamStatusReportedStop = true;
       _onStatus?.call('notListening');
     }
   }
@@ -245,6 +270,27 @@ class SpeechRecognitionService {
       _finalResultDelay,
       _deliverPendingResults,
     );
+  }
+
+  String _duplicateKey(String text) {
+    return text.replaceAll(RegExp(r'[\s.,،؛:!?؟]'), '').toLowerCase();
+  }
+
+  void _dispatchResult(String text) {
+    final key = _duplicateKey(text);
+    final now = DateTime.now();
+
+    if (key.isNotEmpty &&
+        key == _lastDeliveredKey &&
+        _lastDeliveredAt != null &&
+        now.difference(_lastDeliveredAt!) < _duplicateWindow) {
+      debugPrint('Azure STT duplicate result suppressed: "$text"');
+      return;
+    }
+
+    _lastDeliveredKey = key;
+    _lastDeliveredAt = now;
+    _activeResultCallback?.call(text);
   }
 
   void _deliverPendingResults() {
@@ -261,7 +307,7 @@ class SpeechRecognitionService {
 
     debugPrint('Azure STT COMBINED FINAL: "$combinedText"');
 
-    _activeResultCallback?.call(combinedText);
+    _dispatchResult(combinedText);
   }
 
   void _deliverPartialResult(String text) {
@@ -274,7 +320,7 @@ class SpeechRecognitionService {
     _clearPendingResults();
 
     debugPrint('Azure STT PARTIAL FALLBACK: "$partial"');
-    _activeResultCallback?.call(partial);
+    _dispatchResult(partial);
   }
 
   void _clearPendingResults() {
@@ -301,59 +347,59 @@ class SpeechRecognitionService {
   }
 
   Future<void> _disposeAzure({
-  bool flushPendingResults = false,
-}) {
-  // إذا كانت عملية التنظيف جارية، ننتظر نفس العملية.
-  if (_disposeFuture != null) {
-    return _disposeFuture!;
+    bool flushPendingResults = false,
+  }) {
+    // If a cleanup is already running, wait for the same operation.
+    if (_disposeFuture != null) {
+      return _disposeFuture!;
+    }
+
+    final future = _performDispose(
+      flushPendingResults: flushPendingResults,
+    );
+
+    _disposeFuture = future;
+
+    return future.whenComplete(() {
+      _disposeFuture = null;
+    });
   }
 
-  final future = _performDispose(
-    flushPendingResults: flushPendingResults,
-  );
+  Future<void> _performDispose({
+    required bool flushPendingResults,
+  }) async {
+    final subscription = _subscription;
+    final azure = _azure;
 
-  _disposeFuture = future;
+    if (flushPendingResults) {
+      _deliverPendingResults();
+    } else {
+      _clearPendingResults();
+    }
 
-  return future.whenComplete(() {
-    _disposeFuture = null;
-  });
-}
+    _subscription = null;
+    _azure = null;
+    _activeResultCallback = null;
+    _lastFinalizedCount = 0;
+    _partialResultTimer?.cancel();
+    _partialResultTimer = null;
+    _latestPartialText = null;
+    _useLastPartialOnStop = false;
 
-Future<void> _performDispose({
-  required bool flushPendingResults,
-}) async {
-  final subscription = _subscription;
-  final azure = _azure;
-
-  if (flushPendingResults) {
-    _deliverPendingResults();
-  } else {
-    _clearPendingResults();
-  }
-
-  _subscription = null;
-  _azure = null;
-  _activeResultCallback = null;
-  _lastFinalizedCount = 0;
-  _partialResultTimer?.cancel();
-  _partialResultTimer = null;
-  _latestPartialText = null;
-  _useLastPartialOnStop = false;
-
-  try {
-    await subscription?.cancel();
-  } catch (error, stackTrace) {
-    debugPrint('Azure STT subscription cancel error: $error');
-    debugPrintStack(stackTrace: stackTrace);
-  }
-
-  if (azure != null) {
     try {
-      await azure.dispose();
+      await subscription?.cancel();
     } catch (error, stackTrace) {
-      debugPrint('Azure STT dispose error: $error');
+      debugPrint('Azure STT subscription cancel error: $error');
       debugPrintStack(stackTrace: stackTrace);
     }
+
+    if (azure != null) {
+      try {
+        await azure.dispose();
+      } catch (error, stackTrace) {
+        debugPrint('Azure STT dispose error: $error');
+        debugPrintStack(stackTrace: stackTrace);
+      }
+    }
   }
-}
 }
