@@ -25,11 +25,16 @@ import 'dart:math' as math;
 
 enum _VoiceFlowStep {
   idle,
+  awaitingModeChoice,
+  awaitingStayOrNavigate,
+  awaitingNavigationTarget,
   awaitingStartChoice,
   awaitingDestination,
   awaitingDestinationConfirmation,
   awaitingStartTripConfirmation,
 }
+
+enum _VoiceTarget { favorites, profile, login, signup, logout }
 
 class _PlaceSearchException implements Exception {
   const _PlaceSearchException(this.message);
@@ -126,13 +131,14 @@ class _HomePageState extends State<HomePage> {
   String _routeDurationLabel = '';
   String? _activeSessionId;
 
-  bool _voiceGuidanceEnabled = true;
+  final bool _voiceGuidanceEnabled = true;
   bool _followUserCamera = true;
   bool _isSpeakingGuidance = false;
   double _currentHeading = 0;
   String _currentInstructionText = '';
   List<dynamic> _turnSteps = [];
   DateTime _lastAutoCameraMove = DateTime.fromMillisecondsSinceEpoch(0);
+  OrsFailureKind _lastRouteFailure = OrsFailureKind.none;
 
   bool get _flowActive => mounted && !_isNavigating && !_voiceFlowCancelled;
 
@@ -182,17 +188,18 @@ class _HomePageState extends State<HomePage> {
       await VoiceFeedbackService.instance.reloadPreferences();
 
       final user = FirebaseAuth.instance.currentUser;
+      var greeting = 'أهلاً بك.';
       if (user != null) {
         final name = await _resolveSignedInUserName(user);
-        await _speakGuidance(
-          name.isNotEmpty ? 'أهلاً بعودتك يا $name.' : 'أهلاً بعودتك.',
-          force: true,
-        );
-      } else {
-        await _speakGuidance('أهلاً بك.', force: true);
+        greeting = name.isNotEmpty ? 'أهلاً بعودتك يا $name.' : 'أهلاً بعودتك.';
       }
       if (!_flowActive) return;
-      await _promptAndListenForStartPoint();
+
+      // 1) Announce the current page, 2) ask voice or manual input,
+      // 3) if voice: stay on this page or move to another one.
+      await _promptAndListenForModeChoice(
+        intro: '$greeting $_pageAnnouncement',
+      );
     } finally {
       _isVoiceFlowRunning = false;
     }
@@ -201,6 +208,52 @@ class _HomePageState extends State<HomePage> {
   // ---------------------------------------------------------------------------
   // Voice flow: every step speaks, listens once, then decides what is next.
   // ---------------------------------------------------------------------------
+
+  static const String _pageAnnouncement =
+      'أنت الآن في الصفحة الرئيسية، صفحة الخريطة.';
+
+  Future<void> _promptAndListenForModeChoice({String intro = ''}) async {
+    if (!_flowActive) return;
+    _voiceFlowStep = _VoiceFlowStep.awaitingModeChoice;
+    final prefix = intro.isEmpty ? '' : '$intro ';
+    await _speakGuidance(
+      '${prefix}هل تفضل التفاعل الصوتي أم الإدخال اليدوي؟ قل صوتي أو يدوي.',
+      force: true,
+    );
+    if (!_flowActive) return;
+    await _listenOnceForCurrentStep();
+  }
+
+  Future<void> _promptAndListenForStayOrNavigate() async {
+    if (!_flowActive) return;
+    _voiceFlowStep = _VoiceFlowStep.awaitingStayOrNavigate;
+    await _speakGuidance(
+      'هل تريد البقاء في هذه الصفحة أم الانتقال إلى صفحة أخرى؟ قل أبقى أو انتقل.',
+      force: true,
+    );
+    if (!_flowActive) return;
+    await _listenOnceForCurrentStep();
+  }
+
+  String get _availablePagesPhrase {
+    final signedIn = FirebaseAuth.instance.currentUser != null;
+    return [
+      'الأماكن المفضلة',
+      'الملف الشخصي',
+      signedIn ? 'تسجيل الخروج' : 'تسجيل الدخول أو إنشاء حساب',
+    ].join('، ');
+  }
+
+  Future<void> _promptAndListenForNavigationTarget() async {
+    if (!_flowActive) return;
+    _voiceFlowStep = _VoiceFlowStep.awaitingNavigationTarget;
+    await _speakGuidance(
+      'إلى أي صفحة تريد الانتقال؟ يمكنك قول: $_availablePagesPhrase.',
+      force: true,
+    );
+    if (!_flowActive) return;
+    await _listenOnceForCurrentStep();
+  }
 
   Future<void> _promptAndListenForStartPoint() async {
     if (!_flowActive) return;
@@ -376,6 +429,15 @@ class _HomePageState extends State<HomePage> {
     }
 
     switch (target) {
+      case _VoiceFlowStep.awaitingModeChoice:
+        await _promptAndListenForModeChoice();
+        break;
+      case _VoiceFlowStep.awaitingStayOrNavigate:
+        await _promptAndListenForStayOrNavigate();
+        break;
+      case _VoiceFlowStep.awaitingNavigationTarget:
+        await _promptAndListenForNavigationTarget();
+        break;
       case _VoiceFlowStep.awaitingStartChoice:
         await _promptAndListenForStartPoint();
         break;
@@ -403,6 +465,15 @@ class _HomePageState extends State<HomePage> {
     }
 
     switch (_voiceFlowStep) {
+      case _VoiceFlowStep.awaitingModeChoice:
+        await _onModeChoiceSpoken(clean);
+        break;
+      case _VoiceFlowStep.awaitingStayOrNavigate:
+        await _onStayOrNavigateSpoken(clean);
+        break;
+      case _VoiceFlowStep.awaitingNavigationTarget:
+        await _onNavigationTargetSpoken(clean);
+        break;
       case _VoiceFlowStep.awaitingStartChoice:
         await _onStartChoiceSpoken(clean);
         break;
@@ -416,6 +487,138 @@ class _HomePageState extends State<HomePage> {
         await _onTripConfirmationSpoken(clean);
         break;
       case _VoiceFlowStep.idle:
+        break;
+    }
+  }
+
+  Future<void> _onModeChoiceSpoken(String spoken) async {
+    final normalized = _normalizeArabic(spoken);
+    final wantsManual = normalized.contains('يدو');
+    final wantsVoice = normalized.contains('صوت');
+
+    if (wantsManual && !wantsVoice) {
+      _voiceFlowStep = _VoiceFlowStep.idle;
+      _voiceFailedAttempts = 0;
+      await _speakGuidance(
+        'تم اختيار الإدخال اليدوي. استخدم الأزرار على الشاشة، وإذا غيّرت رأيك اضغط على المايك.',
+        force: true,
+      );
+      return;
+    }
+
+    if (wantsVoice && !wantsManual) {
+      _voiceFailedAttempts = 0;
+      await _promptAndListenForStayOrNavigate();
+      return;
+    }
+
+    await _retryVoiceStep(_VoiceFlowStep.awaitingModeChoice);
+  }
+
+  Future<void> _onStayOrNavigateSpoken(String spoken) async {
+    final normalized = _normalizeArabic(spoken);
+    final wantsNavigate =
+        normalized.contains('انتق') || normalized.contains('اخري');
+    final wantsStay = normalized.contains('ابق') ||
+        normalized.contains('بقاء') ||
+        normalized.contains('اكمل') ||
+        normalized.contains('استمر');
+
+    if (wantsStay && !wantsNavigate) {
+      _voiceFailedAttempts = 0;
+      await _promptAndListenForStartPoint();
+      return;
+    }
+
+    if (wantsNavigate && !wantsStay) {
+      _voiceFailedAttempts = 0;
+      await _promptAndListenForNavigationTarget();
+      return;
+    }
+
+    await _retryVoiceStep(_VoiceFlowStep.awaitingStayOrNavigate);
+  }
+
+  _VoiceTarget? _parseNavigationTarget(String normalized, bool signedIn) {
+    if (!signedIn &&
+        (normalized.contains('انشاء') ||
+            normalized.contains('انشئ') ||
+            normalized.contains('جديد'))) {
+      return _VoiceTarget.signup;
+    }
+    if (!signedIn && normalized.contains('دخول')) return _VoiceTarget.login;
+    if (signedIn && normalized.contains('خروج')) return _VoiceTarget.logout;
+    if (normalized.contains('مفضل')) return _VoiceTarget.favorites;
+    if (normalized.contains('ملف') ||
+        normalized.contains('شخصي') ||
+        normalized.contains('بروفايل')) {
+      return _VoiceTarget.profile;
+    }
+    return null;
+  }
+
+  String _targetName(_VoiceTarget target) {
+    switch (target) {
+      case _VoiceTarget.favorites:
+        return 'الأماكن المفضلة';
+      case _VoiceTarget.profile:
+        return 'الملف الشخصي';
+      case _VoiceTarget.login:
+        return 'تسجيل الدخول';
+      case _VoiceTarget.signup:
+        return 'إنشاء حساب';
+      case _VoiceTarget.logout:
+        return 'تسجيل الخروج';
+    }
+  }
+
+  Future<void> _onNavigationTargetSpoken(String spoken) async {
+    final normalized = _normalizeArabic(spoken);
+
+    if (normalized.contains('رئيس') || normalized.contains('خريط')) {
+      _voiceFailedAttempts = 0;
+      await _speakGuidance('أنت بالفعل في الصفحة الرئيسية.', force: true);
+      await _promptAndListenForStartPoint();
+      return;
+    }
+
+    final signedIn = FirebaseAuth.instance.currentUser != null;
+    final target = _parseNavigationTarget(normalized, signedIn);
+    if (target == null) {
+      await _retryVoiceStep(_VoiceFlowStep.awaitingNavigationTarget);
+      return;
+    }
+
+    _voiceFailedAttempts = 0;
+    await _navigateByVoice(target);
+  }
+
+  Future<void> _navigateByVoice(_VoiceTarget target) async {
+    await _speakGuidance('جاري فتح ${_targetName(target)}.', force: true);
+    if (!mounted) return;
+
+    // End this page's voice flow first: the next page starts its own session.
+    _voiceFlowStep = _VoiceFlowStep.idle;
+    _voiceFlowCancelled = true;
+    await SpeechRecognitionService.instance.cancelListening();
+    if (!mounted) return;
+
+    // Not awaited: the flow must finish now, not when the page is closed.
+    switch (target) {
+      case _VoiceTarget.favorites:
+        unawaited(_openFavoritesPage());
+        break;
+      case _VoiceTarget.profile:
+        unawaited(_openProfilePage());
+        break;
+      case _VoiceTarget.login:
+        unawaited(_openLoginPage());
+        break;
+      case _VoiceTarget.signup:
+        unawaited(_openSignupPage());
+        break;
+      case _VoiceTarget.logout:
+        _openLogoutDialog();
         break;
     }
   }
@@ -578,8 +781,14 @@ class _HomePageState extends State<HomePage> {
       if (!_flowActive) return;
 
       if (_routePoints.isEmpty) {
-        // The failure was already announced; let the user pick another place.
-        await _promptAndListenForDestination();
+        // The failure was already announced. Ask for another place only when
+        // the problem is this route; if the service itself failed, asking
+        // again would just repeat the same error.
+        if (_lastRouteFailure == OrsFailureKind.noRoute) {
+          await _promptAndListenForDestination();
+        } else {
+          _voiceFlowStep = _VoiceFlowStep.idle;
+        }
         return;
       }
       await _promptAndListenForTripStartConfirmation();
@@ -1124,34 +1333,42 @@ class _HomePageState extends State<HomePage> {
     });
 
     try {
-      final points = await _orsService.getPedestrianRoute(
+      final result = await _orsService.getPedestrianRouteWithDistance(
         startLocation,
         destination,
       );
       if (!mounted) return;
+      _lastRouteFailure = result.failure;
+      final points = result.points;
       if (points.isEmpty) {
+        // The message depends on the real cause (no route, service down,
+        // bad key, quota...) instead of always saying "no route".
+        final failureMessage = result.userMessage.isNotEmpty
+            ? result.userMessage
+            : 'لا يتوفر مسار مشاة لهذا الاختيار.';
         setState(() {
           _clearRouteVisuals();
           _isCalculatingRoute = false;
-          _searchMessage =
-              'لا يتوفر مسار مشاة بين هاتين النقطتين. جرّب نقطة بداية أو وجهة أخرى.';
+          _searchMessage = failureMessage;
         });
-        _showMessage('لا يتوفر مسار مشاة لهذا الاختيار.', isError: true);
-        await _speakGuidance(
-          'لا يتوفر مسار مشاة لهذا الاختيار. جرّب وجهة أخرى.',
-          force: true,
-        );
+        _showMessage(failureMessage, isError: true);
+        await _speakGuidance(failureMessage, force: true);
         return;
       }
 
-      final distanceMeters = _calculatePolylineDistance(points);
+      // Prefer the distance and walking time reported by ORS; fall back to
+      // the polyline length and a 1.2 m/s estimate only if they are missing.
+      final distanceMeters = result.distanceMeters > 0
+          ? result.distanceMeters
+          : _calculatePolylineDistance(points);
       _turnSteps = _extractTurns(points);
       _currentInstructionText =
           'تم رسم المسار. اضغط بدء الرحلة للتوجيه الصوتي.';
 
-      // ORSService currently exposes route coordinates only. Estimate walking time
-      // from the returned route length at 1.2 m/s until the service returns metadata.
-      final estimatedMinutes = (distanceMeters / 1.2 / 60).ceil();
+      final durationSeconds = result.durationSeconds > 0
+          ? result.durationSeconds
+          : distanceMeters / 1.2;
+      final estimatedMinutes = (durationSeconds / 60).ceil();
 
       setState(() {
         _routePoints = points;
@@ -1667,6 +1884,61 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Future<void> _openFavoritesPage() async {
+    if (!mounted) return;
+    if (FirebaseAuth.instance.currentUser == null) {
+      await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => const GuestAccessPage(feature: GuestFeature.favorites),
+        ),
+      );
+      return;
+    }
+    final dynamic result = await Navigator.push(
+      context,
+      MaterialPageRoute<dynamic>(builder: (_) => const FavoritePage()),
+    );
+    if (!mounted) return;
+    if (result is Map) {
+      await _applyFavoriteResult(result);
+    }
+  }
+
+  Future<void> _openProfilePage() async {
+    if (!mounted) return;
+    final signedIn = FirebaseAuth.instance.currentUser != null;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => signedIn
+            ? const ProfilePage()
+            : const GuestAccessPage(feature: GuestFeature.profile),
+      ),
+    );
+  }
+
+  Future<void> _openLoginPage() async {
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(builder: (_) => const LoginPage()),
+    );
+  }
+
+  Future<void> _openSignupPage() async {
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(builder: (_) => const SignupPage()),
+    );
+  }
+
+  void _openLogoutDialog() {
+    if (!mounted) return;
+    showLogoutDialog(context);
+  }
+
   @override
   void dispose() {
     _voiceFlowCancelled = true;
@@ -1703,13 +1975,17 @@ class _HomePageState extends State<HomePage> {
               return IconButton(
                 tooltip: signedIn ? 'الحساب' : 'تسجيل الدخول أو إنشاء حساب',
                 icon: Icon(signedIn ? Icons.account_circle : Icons.login),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) =>
-                        signedIn ? const ProfilePage() : const LoginPage(),
-                  ),
-                ),
+                onPressed: () async {
+                  await _cancelVoiceFlow();
+                  if (!context.mounted) return;
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          signedIn ? const ProfilePage() : const LoginPage(),
+                    ),
+                  );
+                },
               );
             },
           ),
@@ -2059,52 +2335,24 @@ class _HomePageState extends State<HomePage> {
         currentIndex: 1,
         isSignedIn: FirebaseAuth.instance.currentUser != null,
         onTap: (index) async {
-          final signedIn = FirebaseAuth.instance.currentUser != null;
+          // Leaving Home: stop its voice flow so it does not keep speaking
+          // and listening behind the next page (login/profile start their
+          // own VoiceNavigationService session).
+          if (index != 1) {
+            await _cancelVoiceFlow();
+            if (!mounted) return;
+          }
 
           if (index == 3) {
-            if (!signedIn) {
-              Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => const GuestAccessPage(
-                    feature: GuestFeature.profile,
-                  ),
-                ),
-              );
-            } else {
-              Navigator.push(
-                context,
-                MaterialPageRoute<void>(builder: (_) => const ProfilePage()),
-              );
-            }
+            await _openProfilePage();
           } else if (index == 0) {
-            if (!signedIn) {
-              _promptSignIn();
+            if (FirebaseAuth.instance.currentUser == null) {
+              await _promptSignIn();
             } else {
-              showLogoutDialog(context);
+              _openLogoutDialog();
             }
           } else if (index == 2) {
-            if (!signedIn) {
-              Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => const GuestAccessPage(
-                    feature: GuestFeature.favorites,
-                  ),
-                ),
-              );
-            } else {
-              final dynamic result = await Navigator.push(
-                context,
-                MaterialPageRoute<dynamic>(
-                  builder: (_) => const FavoritePage(),
-                ),
-              );
-              if (!mounted) return;
-              if (result is Map) {
-                await _applyFavoriteResult(result);
-              }
-            }
+            await _openFavoritesPage();
           }
         },
       ),
