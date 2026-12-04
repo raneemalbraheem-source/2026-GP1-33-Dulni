@@ -1882,6 +1882,8 @@ class _HomePageState extends State<HomePage> {
 
       _showMessage('تمت إضافة الموقع إلى المفضلة');
     } catch (e) {
+
+   
       _showMessage('فشل حفظ الموقع في المفضلة', isError: true);
     }
   }
@@ -2255,10 +2257,30 @@ class _HomePageState extends State<HomePage> {
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
-                        onPressed: _saveFavoriteLocation,
-                        icon: const Icon(Icons.favorite),
-                        label: const Text('حفظ في المفضلة'),
+                      onPressed: _saveFavoriteLocation,
+
+                      style: Theme.of(context).brightness == Brightness.dark
+                       ? OutlinedButton.styleFrom(
+                        backgroundColor: const Color(0xFF002850),
+                      side: const BorderSide(
+                      color: Color(0xFF002850),
+                      width: 1.5,
                       ),
+                      )
+                        : null,
+
+                         icon: const Icon(Icons.favorite),
+
+                          label: Text(
+                          'حفظ في المفضلة',
+                           style: TextStyle(
+                           color: Theme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFF4CAF50)
+                          : null,
+                           fontWeight: FontWeight.bold,
+                          ),
+                          ),
+                         ),
                     ),
                     const SizedBox(height: 8),
                     SizedBox(

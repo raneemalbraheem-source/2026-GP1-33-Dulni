@@ -263,22 +263,33 @@ if (command.contains('اختر') ||
   }
 
   final favorite = favorites[selectedIndex];
-  final data = favorite.data();
-  final location = data['location'];
+final data = favorite.data();
 
-  await _voiceService.speak(
-    'جاري فتح الموقع.',
-  );
+final fullAddress =
+    data['address']?.toString() ?? '';
 
-  Navigator.pop(
-    context,
-    {
-      'name': data['placeName'],
-      'address': data['address'],
-      'latitude': location.latitude,
-      'longitude': location.longitude,
-    },
-  );
+final parts = fullAddress.split('|||');
+
+final address = parts[0];
+
+final latitude = double.parse(parts[1]);
+
+final longitude = double.parse(parts[2]);
+
+await _voiceService.speak(
+  'جاري فتح الموقع.',
+);
+
+Navigator.pop(
+  context,
+  {
+    'name': data['placeName'],
+    'address': address,
+    'latitude': latitude,
+    'longitude': longitude,
+  },
+);
+
 
   return;
 }
@@ -456,8 +467,16 @@ return ListView.builder(
               final data = favorite.data();
 
               final name = data['placeName'] ?? 'موقع غير معروف';
-              final address = data['address'] ?? '';
-              final location = data['location'];
+              final fullAddress = data['address'] ?? '';
+
+              final parts = fullAddress.split('|||');
+
+              final address = parts[0];
+
+              final latitude = double.parse(parts[1]);
+
+              final longitude = double.parse(parts[2]);
+              
 
               return Card(
                 margin: const EdgeInsets.only(bottom: 10),
@@ -484,12 +503,8 @@ return ListView.builder(
                       {
                         'name': name,
                         'address': address,
-                        'latitude': location is GeoPoint
-                            ? location.latitude
-                            : data['latitude'],
-                        'longitude': location is GeoPoint
-                            ? location.longitude
-                            : data['longitude'],
+                        'latitude': latitude,
+                        'longitude': longitude,
                       },
                     );
                   },

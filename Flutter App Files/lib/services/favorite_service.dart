@@ -70,9 +70,8 @@ class FavoriteService {
       await target.set({
         'userRef': userRef,
         'placeName': placeName,
-        'address': address,
-        'location': location,
-        'createdAt': FieldValue.serverTimestamp(),
+        'address':'$address|||${location.latitude}|||${location.longitude}',
+
       });
     }
   }
@@ -124,23 +123,32 @@ class FavoriteService {
       .get();
 
   for (final document in existingFavorites.docs) {
-    final data = document.data();
-    final location = data['location'];
+  final data = document.data();
 
-    if (location is GeoPoint &&
-        location.latitude == latitude &&
-        location.longitude == longitude) {
+  final savedAddress =
+      data['address']?.toString() ?? '';
+
+  final parts = savedAddress.split('|||');
+
+  if (parts.length >= 3) {
+    final savedLatitude =
+        double.tryParse(parts[1]);
+
+    final savedLongitude =
+        double.tryParse(parts[2]);
+
+    if (savedLatitude == latitude &&
+        savedLongitude == longitude) {
       await document.reference.delete();
       break;
     }
   }
+}
 
   await _favoritesCollection.add({
     'userRef': _userReference(user),
     'placeName': placeName,
-    'address': address,
-    'location': GeoPoint(latitude, longitude),
-    'createdAt': FieldValue.serverTimestamp(),
+    'address': '$address|||$latitude|||$longitude',
   });
 }
 
@@ -149,7 +157,6 @@ class FavoriteService {
     unawaited(migrateLegacyData().catchError((Object _) {}));
     return _favoritesCollection
         .where('userRef', isEqualTo: _userReference(user))
-        .orderBy('createdAt', descending: true)
         .snapshots();
   }
 
