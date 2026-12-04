@@ -20,8 +20,8 @@ class VoicePreferences {
 
     return VoicePreferences(
       voicePersona: selectedPersona,
-      speechRate: rate is num && rate > 0 && rate <= 1
-          ? rate.toDouble()
+      speechRate: rate is num && rate.isFinite && rate > 0
+          ? rate.clamp(0.3, 1.0).toDouble()
           : 1.0,
     );
   }
@@ -64,11 +64,11 @@ class VoicePreferencesService {
         'اختيار الصوت غير صالح.',
       );
     }
-    if (preferences.speechRate <= 0 || preferences.speechRate > 1) {
+    if (!preferences.speechRate.isFinite || preferences.speechRate < 0.3 || preferences.speechRate > 1) {
       throw ArgumentError.value(
         preferences.speechRate,
         'speechRate',
-        'سرعة التحدث يجب أن تكون أكبر من صفر ولا تتجاوز واحدًا.',
+        'سرعة التحدث يجب أن تكون بين 0.3 و1.0.',
       );
     }
 

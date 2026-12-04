@@ -171,6 +171,15 @@ Future<void> sendSignUpLink({
     return prefs.getString(_pendingActionKey);
   }
 
+  static const deletionContinueUrl = 'https://dulni-d2dd1.web.app/?action=deleteAccount';
+
+  // Firebase Hosting may wrap the action URL in a "link" query parameter.
+  static bool isDeletionLink(Uri uri) {
+    final action = Uri.tryParse(uri.queryParameters['link'] ?? '') ?? Uri();
+    return (action.queryParameters['continueUrl'] ?? uri.queryParameters['continueUrl']) ==
+        deletionContinueUrl;
+  }
+
   Future<void> sendAccountDeletionLink() async {
     final email = _requireCurrentUser().email;
     if (email == null || email.trim().isEmpty) {
@@ -182,7 +191,7 @@ Future<void> sendSignUpLink({
 
     final normalizedEmail = email.trim().toLowerCase();
     final actionCodeSettings = ActionCodeSettings(
-      url: 'https://dulni-d2dd1.web.app',
+      url: deletionContinueUrl,
       handleCodeInApp: true,
       androidPackageName: 'com.example.dulni_project',
       androidInstallApp: false,
@@ -272,7 +281,10 @@ Future<void> sendSignUpLink({
     await user.updatePassword(newPassword);
   }
 
-  Future<void> signOut() => _auth.signOut();
+  Future<void> signOut() async {
+    await clearPendingEmailLinkData();
+    await _auth.signOut();
+  }
 
   /// Deletes the current user's profile document and Firebase Auth account.
   /// Reauthentication is required before any data is removed.

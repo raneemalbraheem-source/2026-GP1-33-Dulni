@@ -66,6 +66,8 @@ class _HomePageState extends State<HomePage> {
     'صحيح',
     'تمام',
     'موافق',
+    'ايوة',
+    'اجل',
     'ابدا',
     'بدء',
     'يلا',
@@ -80,6 +82,8 @@ class _HomePageState extends State<HomePage> {
     'no',
     'غلط',
     'ليس',
+    'غير',
+    'لالا',
   };
 
   final TextEditingController _startController = TextEditingController();
@@ -140,7 +144,13 @@ class _HomePageState extends State<HomePage> {
   DateTime _lastAutoCameraMove = DateTime.fromMillisecondsSinceEpoch(0);
   OrsFailureKind _lastRouteFailure = OrsFailureKind.none;
 
-  bool get _flowActive => mounted && !_isNavigating && !_voiceFlowCancelled;
+  /// True only while Home is the visible, top-most route. A pushed page
+  /// (Profile, Favorites...) or a dialog owns the shared microphone and voice.
+  bool get _homeIsCurrent =>
+      mounted && ModalRoute.of(context)?.isCurrent == true;
+
+  bool get _flowActive =>
+      _homeIsCurrent && !_isNavigating && !_voiceFlowCancelled;
 
   @override
   void initState() {
@@ -159,7 +169,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _initializeHomeVoiceAndLocation() async {
     await _requestPermissionsAndLoadLocation();
-    if (!mounted || _hasSpokenInitialGreeting) return;
+    if (!_homeIsCurrent || _hasSpokenInitialGreeting) return;
     _hasSpokenInitialGreeting = true;
     await _startHomeVoiceOnboarding();
   }
@@ -179,14 +189,11 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _startHomeVoiceOnboarding() async {
-    if (_isVoiceFlowRunning || _isNavigating || !mounted) return;
+    if (_isVoiceFlowRunning || _isNavigating || !_homeIsCurrent) return;
     _isVoiceFlowRunning = true;
     _voiceFlowCancelled = false;
     _voiceFailedAttempts = 0;
     try {
-      // Make sure the voice used now is the saved voice of THIS account.
-      await VoiceFeedbackService.instance.reloadPreferences();
-
       final user = FirebaseAuth.instance.currentUser;
       var greeting = 'أهلاً بك.';
       if (user != null) {
@@ -311,9 +318,21 @@ class _HomePageState extends State<HomePage> {
     if (_micPermissionChecked) return _micPermissionGranted;
     if (!mounted) return false;
 
-    final granted = await PermissionService.requestMicrophonePermission(
-      context,
-    );
+    bool granted;
+    try {
+      granted = await PermissionService.requestMicrophonePermission(context);
+    } catch (error) {
+      // The helper speaks a prompt first; if that fails, stop the voice flow
+      // but allow another attempt later.
+      debugPrint('Microphone permission request failed: $error');
+      _voiceFlowCancelled = true;
+      _voiceFlowStep = _VoiceFlowStep.idle;
+      _showMessage(
+        'تعذر طلب إذن الميكروفون. تحقق من الاتصال وحاول مجددًا.',
+        isError: true,
+      );
+      return false;
+    }
     _micPermissionChecked = true;
     _micPermissionGranted = granted;
 
@@ -369,6 +388,7 @@ class _HomePageState extends State<HomePage> {
       try {
         return await completer.future.timeout(const Duration(seconds: 10));
       } on TimeoutException {
+        if (!_homeIsCurrent) return '';
         // Stopping flushes whatever was already recognised.
         await SpeechRecognitionService.instance.stopListening();
         return completer.isCompleted ? await completer.future : '';
@@ -376,7 +396,11 @@ class _HomePageState extends State<HomePage> {
     } finally {
       _captureBusy = false;
       if (identical(_captureCompleter, completer)) _captureCompleter = null;
-      await SpeechRecognitionService.instance.stopListening();
+      // Another page may already own the shared microphone when a Home turn
+      // ends, so only stop it while Home is still the current page.
+      if (_homeIsCurrent) {
+        await SpeechRecognitionService.instance.stopListening();
+      }
       if (mounted) setState(() => _isListening = false);
     }
   }
@@ -820,7 +844,13 @@ class _HomePageState extends State<HomePage> {
   // ---------------------------------------------------------------------------
 
   Future<void> _requestPermissionsAndLoadLocation() async {
-    final granted = await PermissionService.requestLocationPermission(context);
+    bool granted;
+    try {
+      granted = await PermissionService.requestLocationPermission(context);
+    } catch (error) {
+      debugPrint('Location permission request failed: $error');
+      granted = false;
+    }
     if (!mounted) return;
 
     setState(() => _locationPermissionGranted = granted);
@@ -935,10 +965,17 @@ class _HomePageState extends State<HomePage> {
     _routeStartLocation = null;
   }
 
-  Future<void> _speakGuidance(String message, {bool force = false}) async {
+  Future<void> _speakGuidance(
+    String message, {
+    bool force = false,
+    bool allowWhenCovered = false,
+  }) async {
     if (!_voiceGuidanceEnabled && !force) return;
     final clean = message.trim();
     if (clean.isEmpty || !mounted) return;
+    // Do not talk over another page, unless a trip is running (turn-by-turn
+    // guidance must continue) or the caller explicitly allows it.
+    if (!allowWhenCovered && !_isNavigating && !_homeIsCurrent) return;
 
     _speakingCount++;
     setState(() {
@@ -1738,7 +1775,9 @@ class _HomePageState extends State<HomePage> {
               ? 'تم إلغاء الرحلة.'
               : 'تم إنهاء الرحلة وحفظ وقت الانتهاء.';
       _showMessage(endMessage);
-      unawaited(_speakGuidance(endMessage, force: true));
+      unawaited(
+        _speakGuidance(endMessage, force: true, allowWhenCovered: true),
+      );
     } catch (error) {
       debugPrint('Failed to finish navigation session: $error');
       if (mounted) {
@@ -1753,7 +1792,8 @@ class _HomePageState extends State<HomePage> {
 
   /// Mic button: starts the guided voice flow at the destination step.
   Future<void> _startVoiceDestinationSearch() async {
-    if (_isNavigating ||
+    if (!_homeIsCurrent ||
+        _isNavigating ||
         _isCalculatingRoute ||
         _isListening ||
         _isVoiceFlowRunning) {

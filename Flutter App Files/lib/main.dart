@@ -10,7 +10,11 @@ import 'package:firebase_app_check/firebase_app_check.dart';
 import 'app_theme.dart';
 import 'firebase_options.dart';
 import 'pages/home_page.dart';
+import 'pages/profile_page.dart';
+import 'pages/signup_page.dart';
 import 'services/auth_service.dart';
+
+const bool _startAtProfile = bool.fromEnvironment('START_AT_PROFILE');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -93,6 +97,7 @@ class _DulniAppState extends State<DulniApp> {
     // initial-link and stream callbacks deliver it.
     if (!_linksBeingHandled.add(emailLink)) return;
 
+    final deletionLink = AuthService.isDeletionLink(uri);
     try {
       if (!await _authService.isEmailSignInLink(emailLink)) {
         _showMessage(
@@ -103,6 +108,31 @@ class _DulniAppState extends State<DulniApp> {
       }
 
       var email = await _authService.getPendingEmail();
+      final pendingAction = await _authService.getPendingEmailLinkAction();
+      if (deletionLink || pendingAction == 'deleteAccount') {
+        if (!deletionLink ||
+            pendingAction != 'deleteAccount' ||
+            email == null ||
+            email.isEmpty ||
+            _authService.currentUser == null) {
+          _showMessage('لإكمال الحذف، اطلب رابط حذف جديد من الملف الشخصي وافتحه على الجهاز نفسه.');
+          return;
+        }
+        await _authService.completeAccountDeletionWithEmailLink(
+          email: email,
+          emailLink: emailLink,
+        );
+        await _authService.clearPendingEmailLinkData();
+        _navigatorKey.currentState?.pushAndRemoveUntil<void>(
+          PageRouteBuilder<void>(
+            transitionDuration: Duration.zero,
+            pageBuilder: (_, _, _) => const SignupPage(),
+          ),
+          (_) => false,
+        );
+        _showMessage('تم حذف الحساب بنجاح.');
+        return;
+      }
 
       // Firebase requires the email address again if the link is opened
       // on a device that does not have the original pending email saved.
@@ -116,17 +146,6 @@ class _DulniAppState extends State<DulniApp> {
       }
 
       if (email.trim().isEmpty) return;
-
-      final pendingAction = await _authService.getPendingEmailLinkAction();
-      if (pendingAction == 'deleteAccount') {
-        await _authService.completeAccountDeletionWithEmailLink(
-          email: email,
-          emailLink: emailLink,
-        );
-        await _authService.clearPendingEmailLinkData();
-        _showMessage('تم حذف الحساب بنجاح.');
-        return;
-      }
 
       await _authService.completeEmailLinkSignIn(
         email: email,
@@ -166,7 +185,9 @@ class _DulniAppState extends State<DulniApp> {
     } on FirebaseAuthException catch (error) {
       debugPrint('Email link authentication failed: ${error.code}');
 
-      if (error.code == 'expired-action-code' ||
+      if (deletionLink) {
+        _showMessage('تعذر إكمال حذف الحساب. افتح رابطًا صالحًا على هذا الجهاز أو اطلب رابط حذف جديدًا.');
+      } else if (error.code == 'expired-action-code' ||
           error.code == 'invalid-action-code' ||
           error.code == 'invalid-email-link') {
         _showMessage(
@@ -180,7 +201,9 @@ class _DulniAppState extends State<DulniApp> {
       }
     } catch (error) {
       debugPrint('Email link processing failed.');
-      _showMessage('تعذر إكمال تسجيل الدخول. تحقق من الاتصال وحاول مجددًا.');
+      _showMessage(deletionLink
+          ? 'تعذر إكمال حذف الحساب. تحقق من الاتصال واطلب رابط حذف جديدًا.'
+          : 'تعذر إكمال تسجيل الدخول. تحقق من الاتصال وحاول مجددًا.');
     }
   }
 
@@ -281,7 +304,9 @@ class _DulniAppState extends State<DulniApp> {
       theme: buildDulniTheme(Brightness.light),
       darkTheme: buildDulniTheme(Brightness.dark),
       themeMode: ThemeMode.system,
-      home: const HomePage(),
+      home: _startAtProfile && FirebaseAuth.instance.currentUser != null
+          ? const ProfilePage()
+          : const HomePage(),
     );
   }
 }

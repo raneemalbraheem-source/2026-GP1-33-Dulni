@@ -11,17 +11,31 @@ typedef SpeechStatusCallback = void Function(String status);
 typedef SpeechErrorCallback = void Function(String message);
 
 class SpeechRecognitionService {
-  SpeechRecognitionService._();
+  SpeechRecognitionService._()
+    : this.withServices(
+        VoiceBackendService.instance.getSttToken,
+        AzureRecognitionSession.new,
+      );
 
-  static final SpeechRecognitionService instance =
-      SpeechRecognitionService._();
+  @visibleForTesting
+  SpeechRecognitionService.withServices(this._fetchToken, this._newSession);
+
+  final Future<Map<String, dynamic>> Function() _fetchToken;
+  final AzureRecognitionSession Function({
+    required AzureSpeechConfig config,
+    required String locale,
+  })
+  _newSession;
+
+  static final SpeechRecognitionService instance = SpeechRecognitionService._();
 
   AzureRecognitionSession? _azure;
   StreamSubscription<TranscriptionState>? _subscription;
 
   bool _isStarting = false;
-
-  Future<void>? _disposeFuture;
+  bool _isClosing = false;
+  Future<void> _lifecycle = Future<void>.value();
+  int _generation = 0;
 
   final String _arabicLocaleId = 'ar-SA';
   final String _englishLocaleId = 'en-US';
@@ -40,15 +54,6 @@ class SpeechRecognitionService {
   String? _latestPartialText;
   bool _useLastPartialOnStop = false;
 
-  // Used to stop the same sentence from being delivered twice
-  // (once as a partial fallback, then again as the final result).
-  String? _lastDeliveredKey;
-  DateTime? _lastDeliveredAt;
-  static const Duration _duplicateWindow = Duration(seconds: 5);
-
-  // Stream-driven "notListening" is reported once per session.
-  bool _streamStatusReportedStop = false;
-
   String? _cachedToken;
   String? _cachedRegion;
   DateTime? _tokenExpiry;
@@ -57,10 +62,8 @@ class SpeechRecognitionService {
   Timer? _finalResultTimer;
   Timer? _partialResultTimer;
 
-  static const Duration _finalResultDelay =
-      Duration(milliseconds: 1600);
-  static const Duration _partialResultDelay =
-      Duration(milliseconds: 1200);
+  static const Duration _finalResultDelay = Duration(milliseconds: 1600);
+  static const Duration _partialResultDelay = Duration(milliseconds: 1200);
 
   Future<bool> initialize({
     SpeechStatusCallback? onStatus,
@@ -79,14 +82,10 @@ class SpeechRecognitionService {
         _cachedRegion != null &&
         _tokenExpiry != null &&
         now.isBefore(_tokenExpiry!)) {
-      return {
-        'token': _cachedToken!,
-        'region': _cachedRegion!,
-      };
+      return {'token': _cachedToken!, 'region': _cachedRegion!};
     }
 
-    final credentials =
-        await VoiceBackendService.instance.getSttToken();
+    final credentials = await _fetchToken();
 
     _cachedToken = credentials['token'] as String;
     _cachedRegion = credentials['region'] as String;
@@ -95,16 +94,11 @@ class SpeechRecognitionService {
     // Refresh slightly early to avoid expiration during recognition.
     _tokenExpiry = now.add(const Duration(minutes: 8));
 
-    return {
-      'token': _cachedToken!,
-      'region': _cachedRegion!,
-    };
+    return {'token': _cachedToken!, 'region': _cachedRegion!};
   }
 
   String _normalizeLocale(String? localeId) {
-    final locale = (localeId ?? 'ar-SA')
-        .replaceAll('_', '-')
-        .toLowerCase();
+    final locale = (localeId ?? 'ar-SA').replaceAll('_', '-').toLowerCase();
 
     if (locale.startsWith('en')) {
       return 'en-US';
@@ -119,36 +113,49 @@ class SpeechRecognitionService {
     SpeechErrorCallback? onError,
     String? localeId,
     bool useLastPartialOnStop = false,
-  }) async {
-    // A start request is already in progress.
-    if (_isStarting) {
-      return false;
-    }
+  }) {
+    final generation = _generation;
+    return _inOrder(() async {
+      if (generation != _generation || isListening) return false;
+      // The peer can finish before its notListening event is delivered.
+      if (_azure != null) await _disposeAzure(flushPendingResults: true);
+      if (generation != _generation) return false;
+      await initialize(onStatus: onStatus, onError: onError);
+      return _startSession(
+        generation,
+        onResult,
+        localeId,
+        useLastPartialOnStop,
+      );
+    });
+  }
 
+  Future<T> _inOrder<T>(Future<T> Function() action) {
+    final result = _lifecycle.then((_) => action());
+    _lifecycle = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
+  Future<bool> _startSession(
+    int generation,
+    SpeechTextCallback onResult,
+    String? localeId,
+    bool useLastPartialOnStop,
+  ) async {
     _isStarting = true;
+    _activeResultCallback = onResult;
+    _lastFinalizedCount = 0;
+    _lastError = null;
+    _latestPartialText = null;
+    _useLastPartialOnStop = useLastPartialOnStop;
+    _clearPendingResults();
 
     try {
-      // A previous session (still running, or ended by the server but not
-      // cleaned up) must be released first. Before, a second request while
-      // listening silently returned false and the old callback kept
-      // receiving the new answers.
-      if (_azure != null) {
-        await _disposeAzure();
-      }
-
-      await initialize(onStatus: onStatus, onError: onError);
-
-      _activeResultCallback = onResult;
-      _lastFinalizedCount = 0;
-      _lastError = null;
-      _latestPartialText = null;
-      _useLastPartialOnStop = useLastPartialOnStop;
-      _lastDeliveredKey = null;
-      _lastDeliveredAt = null;
-      _streamStatusReportedStop = false;
-      _clearPendingResults();
-
       final credentials = await _getAzureCredentials();
+      if (generation != _generation) return false;
 
       final language = _normalizeLocale(localeId);
 
@@ -157,10 +164,7 @@ class SpeechRecognitionService {
         token: credentials['token']!,
       );
 
-      final azure = AzureRecognitionSession(
-        config: config,
-        locale: language,
-      );
+      final azure = _newSession(config: config, locale: language);
 
       _azure = azure;
 
@@ -172,9 +176,7 @@ class SpeechRecognitionService {
 
           _lastError = error.toString();
 
-          _onError?.call(
-            'Speech recognition connection failed.',
-          );
+          _onError?.call('Speech recognition connection failed.');
         },
         onDone: () {
           debugPrint('Azure STT stream closed.');
@@ -183,7 +185,7 @@ class SpeechRecognitionService {
 
       await azure.startListening();
 
-      if (!azure.isListening()) {
+      if (generation != _generation || !azure.isListening()) {
         await _disposeAzure();
         return false;
       }
@@ -194,9 +196,7 @@ class SpeechRecognitionService {
       debugPrint('Azure STT start error: $error');
       debugPrintStack(stackTrace: stackTrace);
 
-      _onError?.call(
-        'Unable to start speech recognition.',
-      );
+      _onError?.call('Unable to start speech recognition.');
 
       await _disposeAzure();
       return false;
@@ -238,8 +238,7 @@ class SpeechRecognitionService {
     }
 
     if (finalized.length > _lastFinalizedCount) {
-      final newResults =
-          finalized.skip(_lastFinalizedCount).toList();
+      final newResults = finalized.skip(_lastFinalizedCount).toList();
 
       _lastFinalizedCount = finalized.length;
 
@@ -253,12 +252,19 @@ class SpeechRecognitionService {
       }
     }
 
-    if (state.isListening) {
-      _streamStatusReportedStop = false;
-    } else if (!_isStarting && !_streamStatusReportedStop) {
-      // Report the stop once instead of on every transcription update.
-      _streamStatusReportedStop = true;
-      _onStatus?.call('notListening');
+    final session = _azure;
+    if (!state.isListening &&
+        !_isStarting &&
+        !_isClosing &&
+        session != null &&
+        !session.isListening()) {
+      unawaited(
+        _inOrder(() async {
+          if (!identical(_azure, session)) return;
+          await _disposeAzure(flushPendingResults: true);
+          _onStatus?.call('notListening');
+        }),
+      );
     }
   }
 
@@ -266,31 +272,7 @@ class SpeechRecognitionService {
     _pendingFinalResults.add(text);
 
     _finalResultTimer?.cancel();
-    _finalResultTimer = Timer(
-      _finalResultDelay,
-      _deliverPendingResults,
-    );
-  }
-
-  String _duplicateKey(String text) {
-    return text.replaceAll(RegExp(r'[\s.,،؛:!?؟]'), '').toLowerCase();
-  }
-
-  void _dispatchResult(String text) {
-    final key = _duplicateKey(text);
-    final now = DateTime.now();
-
-    if (key.isNotEmpty &&
-        key == _lastDeliveredKey &&
-        _lastDeliveredAt != null &&
-        now.difference(_lastDeliveredAt!) < _duplicateWindow) {
-      debugPrint('Azure STT duplicate result suppressed: "$text"');
-      return;
-    }
-
-    _lastDeliveredKey = key;
-    _lastDeliveredAt = now;
-    _activeResultCallback?.call(text);
+    _finalResultTimer = Timer(_finalResultDelay, _deliverPendingResults);
   }
 
   void _deliverPendingResults() {
@@ -307,7 +289,7 @@ class SpeechRecognitionService {
 
     debugPrint('Azure STT COMBINED FINAL: "$combinedText"');
 
-    _dispatchResult(combinedText);
+    _activeResultCallback?.call(combinedText);
   }
 
   void _deliverPartialResult(String text) {
@@ -320,7 +302,7 @@ class SpeechRecognitionService {
     _clearPendingResults();
 
     debugPrint('Azure STT PARTIAL FALLBACK: "$partial"');
-    _dispatchResult(partial);
+    _activeResultCallback?.call(partial);
   }
 
   void _clearPendingResults() {
@@ -329,49 +311,36 @@ class SpeechRecognitionService {
     _pendingFinalResults.clear();
   }
 
-  Future<void> stopListening() async {
-    final partial = _latestPartialText;
-    if (_useLastPartialOnStop &&
-        _pendingFinalResults.isEmpty &&
-        partial != null &&
-        partial.trim().isNotEmpty) {
-      _deliverPartialResult(partial);
-    }
-    await _disposeAzure(flushPendingResults: true);
-    _onStatus?.call('notListening');
-  }
+  Future<void> stopListening() => _endSession(flushPendingResults: true);
 
-  Future<void> cancelListening() async {
-    await _disposeAzure();
-    _onStatus?.call('notListening');
-  }
+  Future<void> cancelListening() => _endSession(flushPendingResults: false);
 
-  Future<void> _disposeAzure({
-    bool flushPendingResults = false,
-  }) {
-    // If a cleanup is already running, wait for the same operation.
-    if (_disposeFuture != null) {
-      return _disposeFuture!;
-    }
-
-    final future = _performDispose(
-      flushPendingResults: flushPendingResults,
-    );
-
-    _disposeFuture = future;
-
-    return future.whenComplete(() {
-      _disposeFuture = null;
+  Future<void> _endSession({required bool flushPendingResults}) {
+    _generation++;
+    if (!flushPendingResults) _activeResultCallback = null;
+    return _inOrder(() async {
+      await _disposeAzure(flushPendingResults: flushPendingResults);
+      _onStatus?.call('notListening');
     });
   }
 
-  Future<void> _performDispose({
-    required bool flushPendingResults,
-  }) async {
+  Future<void> _disposeAzure({bool flushPendingResults = false}) async {
     final subscription = _subscription;
     final azure = _azure;
 
+    _isClosing = true;
     if (flushPendingResults) {
+      try {
+        await azure?.finishInput();
+      } catch (error) {
+        debugPrint('Azure STT end-of-stream error: $error');
+      }
+      final partial = _latestPartialText;
+      if (_useLastPartialOnStop &&
+          _pendingFinalResults.isEmpty &&
+          partial != null) {
+        _deliverPartialResult(partial);
+      }
       _deliverPendingResults();
     } else {
       _clearPendingResults();
@@ -401,5 +370,6 @@ class SpeechRecognitionService {
         debugPrintStack(stackTrace: stackTrace);
       }
     }
+    _isClosing = false;
   }
 }

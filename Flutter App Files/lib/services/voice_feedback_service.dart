@@ -1,6 +1,8 @@
+
 import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 import 'voice_backend_service.dart';
@@ -20,7 +22,9 @@ class VoiceFeedbackService {
   Future<void>? _initializing;
   bool _isSpeaking = false;
   bool _disposed = false;
-  bool _preferencesLoaded = false;
+  String? _preferencesOwner;
+  Future<void>? _pendingPreferences;
+  int _preferencesRevision = 0;
 
   String _voicePersona = 'sara';
   double _speechRate = 1.0;
@@ -28,10 +32,6 @@ class VoiceFeedbackService {
   int _generationId = 0;
 
   Completer<void>? _playbackCompleter;
-
-  // Safety net: if the player never reports completion, do not freeze
-  // the voice flow forever.
-  static const Duration _maxPlaybackWait = Duration(seconds: 30);
 
   String get voicePersona => _voicePersona;
   bool get isSpeaking => _isSpeaking;
@@ -50,7 +50,6 @@ class VoiceFeedbackService {
 
     await _player.setReleaseMode(ReleaseMode.stop);
 
-    await _completionSubscription?.cancel();
     _completionSubscription =
         _player.onPlayerComplete.listen((_) {
       _isSpeaking = false;
@@ -63,50 +62,35 @@ class VoiceFeedbackService {
       _playbackCompleter = null;
     });
 
-    if (!_preferencesLoaded) {
-      try {
-        final preferences = await VoicePreferencesService().load();
-        if (!_preferencesLoaded) {
-          _applyLoadedPreferences(
-            preferences.voicePersona,
-            preferences.speechRate,
-          );
-        }
-      } catch (error) {
-        // Guest users and offline sessions keep the safe defaults.
-        debugPrint('Voice preferences unavailable; using defaults: $error');
-      } finally {
-        _preferencesLoaded = true;
-      }
-    }
     _initialized = true;
   }
 
-  /// Re-reads the saved preferences of the CURRENT user.
-  /// Call it when the screen opens so a different account (or a guest)
-  /// never inherits the previous user's voice settings.
-  Future<void> reloadPreferences() async {
-    try {
-      final preferences = await VoicePreferencesService().load();
-      _applyLoadedPreferences(
-        preferences.voicePersona,
-        preferences.speechRate,
-      );
-    } catch (error) {
-      debugPrint('Voice preferences unavailable; using defaults: $error');
+  Future<void> _useCurrentAccount() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (_preferencesOwner != uid) {
+      _preferencesOwner = uid;
+      final revision = ++_preferencesRevision;
       _voicePersona = 'sara';
       _speechRate = 1.0;
-    } finally {
-      _preferencesLoaded = true;
+      _pendingPreferences = uid == null ? null : _loadAccountPreferences(revision);
     }
+    await _pendingPreferences;
   }
 
-  // Stored values are validated here: speak() throws on an unknown persona or
-  // an out-of-range rate, which would silently mute all guidance.
-  void _applyLoadedPreferences(String persona, double rate) {
-    _voicePersona =
-        (persona == 'sara' || persona == 'abdulaziz') ? persona : 'sara';
-    _speechRate = rate.isNaN ? 1.0 : rate.clamp(0.3, 1.0).toDouble();
+  Future<void> _loadAccountPreferences(int revision) async {
+    try {
+      final saved = await VoicePreferencesService().load();
+      if (revision != _preferencesRevision) return;
+      // A stored value outside the supported range must not silence all
+      // guidance (speak() throws on it), so correct it here.
+      final persona = saved.voicePersona;
+      _voicePersona =
+          (persona == 'sara' || persona == 'abdulaziz') ? persona : 'sara';
+      final rate = saved.speechRate;
+      _speechRate = rate.isNaN ? 1.0 : rate.clamp(0.3, 1.0).toDouble();
+    } catch (error) {
+      debugPrint('Voice preferences unavailable: $error');
+    }
   }
 
   void setVoicePersona(String persona) {
@@ -121,13 +105,14 @@ class VoiceFeedbackService {
     required String voicePersona,
     required double speechRate,
   }) async {
-    setVoicePersona(voicePersona);
-    if (speechRate < 0.3 || speechRate > 1.0) {
+    if (!speechRate.isFinite || speechRate < 0.3 || speechRate > 1.0) {
       throw ArgumentError.value(speechRate, 'speechRate');
     }
+    setVoicePersona(voicePersona);
     _speechRate = speechRate;
-    _preferencesLoaded = true;
-    if (!_initialized) await initialize();
+    _preferencesOwner = FirebaseAuth.instance.currentUser?.uid;
+    _preferencesRevision++;
+    _pendingPreferences = null;
   }
 
   Future<void> speak(
@@ -139,6 +124,7 @@ class VoiceFeedbackService {
 
     final requestId = ++_generationId;
     if (!_initialized) await initialize();
+    await _useCurrentAccount();
     if (_disposed || requestId != _generationId) return;
 
     final selectedPersona = voicePersona ?? _voicePersona;
@@ -186,8 +172,10 @@ class VoiceFeedbackService {
         }
       }
 
+      // Safety net: never freeze the voice flow if the player does not
+      // report completion.
       await completer.future.timeout(
-        _maxPlaybackWait,
+        const Duration(seconds: 30),
         onTimeout: () {
           debugPrint('TTS playback wait timed out.');
         },

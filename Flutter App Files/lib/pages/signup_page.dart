@@ -11,6 +11,7 @@ import '../services/permission_service.dart';
 import '../services/auth_service.dart';
 import '../services/voice_navigation_service.dart';
 import 'guest_access_page.dart';
+import '../services/profile_name.dart';
 import 'login_page.dart';
 
 enum _VoiceMode { manual, commands, field, review }
@@ -29,9 +30,6 @@ class _SignupPageState extends State<SignupPage> {
     r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$",
   );
   static final RegExp _englishPrintableCharacters = RegExp(r'[\x21-\x7E]');
-  static final RegExp _namePattern = RegExp(
-    r"^[A-Za-z\u0621-\u064A\u066E-\u06D3\u06FA-\u06FC\u064B-\u065F\u0670\u06D6-\u06ED ]+$",
-  );
   static final RegExp _allowedNameCharacters = RegExp(
     r"[A-Za-z\u0621-\u064A\u066E-\u06D3\u06FA-\u06FC\u064B-\u065F\u0670\u06D6-\u06ED ]",
   );
@@ -61,7 +59,7 @@ class _SignupPageState extends State<SignupPage> {
 
   bool get _nameIsValid {
     final name = _nameController.text.trim();
-    return name.length >= 2 && name.length <= 20 && _namePattern.hasMatch(name);
+    return name.length >= 2 && name.length <= 20 && fullNamePattern.hasMatch(name);
   }
 
   bool get _emailIsValid {
@@ -386,7 +384,7 @@ void _startSilenceTimer() {
                           if (name.isEmpty) {
                             return 'أدخل الاسم الكامل.';
                           }
-                          if (!_namePattern.hasMatch(name)) {
+                          if (!fullNamePattern.hasMatch(name)) {
                             return 'الاسم يقبل الحروف والمسافات فقط.';
                           }
                           if (name.length < 2 || name.length > 20) {
@@ -1278,7 +1276,7 @@ return result;
         if (name.length > 20) {
           return 'الاسم تجاوز 20 حرفًا. يرجى اختصار الاسم.';
         }
-        if (!_namePattern.hasMatch(name)) {
+        if (!fullNamePattern.hasMatch(name)) {
           return 'الاسم يقبل الحروف والمسافات فقط.';
         }
         return null;
