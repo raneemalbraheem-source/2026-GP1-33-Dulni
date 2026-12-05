@@ -546,6 +546,8 @@ class _HomePageState extends State<HomePage> {
     final wantsStay = normalized.contains('ابق') ||
         normalized.contains('بقاء') ||
         normalized.contains('اكمل') ||
+        normalized.contains('ابقى') ||
+        normalized.contains('ابقا') ||
         normalized.contains('استمر');
 
     if (wantsStay && !wantsNavigate) {
