@@ -10,6 +10,7 @@ import 'package:http/http.dart' as http;
 
 import '../services/speech_recognition_service.dart';
 import '../services/voice_feedback_service.dart';
+import '../services/voice_navigation_service.dart';
 
 import '../services/logout_helper.dart';
 import '../services/ors_service.dart';
@@ -26,15 +27,11 @@ import 'dart:math' as math;
 enum _VoiceFlowStep {
   idle,
   awaitingModeChoice,
-  awaitingStayOrNavigate,
-  awaitingNavigationTarget,
   awaitingStartChoice,
   awaitingDestination,
   awaitingDestinationConfirmation,
   awaitingStartTripConfirmation,
 }
-
-enum _VoiceTarget { favorites, profile, login, signup, logout }
 
 class _PlaceSearchException implements Exception {
   const _PlaceSearchException(this.message);
@@ -195,17 +192,18 @@ class _HomePageState extends State<HomePage> {
     _voiceFailedAttempts = 0;
     try {
       final user = FirebaseAuth.instance.currentUser;
-      var greeting = 'أهلاً بك.';
+      var greeting = '';
       if (user != null) {
         final name = await _resolveSignedInUserName(user);
         greeting = name.isNotEmpty ? 'أهلاً بعودتك يا $name.' : 'أهلاً بعودتك.';
       }
       if (!_flowActive) return;
 
-      // 1) Announce the current page, 2) ask voice or manual input,
-      // 3) if voice: stay on this page or move to another one.
+      // Same sequence and wording as the other pages: welcome + "voice
+      // experience?" (yes/no), then the shared "move to another page?"
+      // question, which comes from VoiceNavigationService.
       await _promptAndListenForModeChoice(
-        intro: '$greeting $_pageAnnouncement',
+        intro: greeting.isEmpty ? _welcomeSentence : '$greeting $_welcomeSentence',
       );
     } finally {
       _isVoiceFlowRunning = false;
@@ -216,57 +214,87 @@ class _HomePageState extends State<HomePage> {
   // Voice flow: every step speaks, listens once, then decides what is next.
   // ---------------------------------------------------------------------------
 
-  static const String _pageAnnouncement =
-      'أنت الآن في الصفحة الرئيسية، صفحة الخريطة.';
+  static const String _welcomeSentence =
+      'مرحباً بك في الصفحة الرئيسية في تطبيق دلني.';
 
   Future<void> _promptAndListenForModeChoice({String intro = ''}) async {
     if (!_flowActive) return;
     _voiceFlowStep = _VoiceFlowStep.awaitingModeChoice;
     final prefix = intro.isEmpty ? '' : '$intro ';
     await _speakGuidance(
-      '${prefix}هل تفضل التفاعل الصوتي أم الإدخال اليدوي؟ قل صوتي أو يدوي.',
+      '${prefix}هل ترغب باستخدام التجربة الصوتية؟ قل نعم أو لا.',
       force: true,
     );
     if (!_flowActive) return;
     await _listenOnceForCurrentStep();
   }
 
-  Future<void> _promptAndListenForStayOrNavigate() async {
+  /// The "stay on this page or move to another one" question is asked by the
+  /// shared VoiceNavigationService, so its wording and behaviour are exactly
+  /// the same as on every other page.
+  Future<void> _startVoiceNavigationSession() async {
     if (!_flowActive) return;
-    _voiceFlowStep = _VoiceFlowStep.awaitingStayOrNavigate;
-    await _speakGuidance(
-      'هل تريد البقاء في هذه الصفحة أم الانتقال إلى صفحة أخرى؟ قل أبقى أو انتقل.',
-      force: true,
+    final started = await VoiceNavigationService.instance.start(
+      context: context,
+      currentPage: VoiceNavigationPage.home,
+      isSignedIn: FirebaseAuth.instance.currentUser != null,
+      onNavigate: _handleVoiceNavigation,
+      onComplete: _resumeHomeVoice,
     );
-    if (!_flowActive) return;
-    await _listenOnceForCurrentStep();
+    if (!started && _flowActive) {
+      await _resumeHomeVoice();
+    }
   }
 
-  String get _availablePagesPhrase {
-    final signedIn = FirebaseAuth.instance.currentUser != null;
-    return [
-      'الأماكن المفضلة',
-      'الملف الشخصي',
-      signedIn ? 'تسجيل الخروج' : 'تسجيل الدخول أو إنشاء حساب',
-    ].join('، ');
+  Future<void> _handleVoiceNavigation(VoiceNavigationAction action) async {
+    if (!mounted) return;
+    // The navigation service has already ended its own session.
+    _voiceFlowStep = _VoiceFlowStep.idle;
+    _voiceFlowCancelled = true;
+
+    // Not awaited: this callback must finish now, not when the page closes.
+    switch (action) {
+      case VoiceNavigationAction.home:
+        break;
+      case VoiceNavigationAction.favorites:
+        unawaited(_openFavoritesPage());
+        break;
+      case VoiceNavigationAction.profile:
+        unawaited(_openProfilePage());
+        break;
+      case VoiceNavigationAction.login:
+        unawaited(_openLoginPage());
+        break;
+      case VoiceNavigationAction.signup:
+        unawaited(_openSignupPage());
+        break;
+      case VoiceNavigationAction.logout:
+        _openLogoutDialog();
+        break;
+    }
   }
 
-  Future<void> _promptAndListenForNavigationTarget() async {
-    if (!_flowActive) return;
-    _voiceFlowStep = _VoiceFlowStep.awaitingNavigationTarget;
-    await _speakGuidance(
-      'إلى أي صفحة تريد الانتقال؟ يمكنك قول: $_availablePagesPhrase.',
-      force: true,
-    );
-    if (!_flowActive) return;
-    await _listenOnceForCurrentStep();
+  /// The user chose to stay on this page: continue with the map questions.
+  Future<void> _resumeHomeVoice() async {
+    if (_isVoiceFlowRunning || _isNavigating || !_homeIsCurrent) return;
+    _isVoiceFlowRunning = true;
+    _voiceFlowCancelled = false;
+    _voiceFailedAttempts = 0;
+    try {
+      await _promptAndListenForStartPoint(
+        intro: 'أنت الآن في الصفحة الرئيسية.',
+      );
+    } finally {
+      _isVoiceFlowRunning = false;
+    }
   }
 
-  Future<void> _promptAndListenForStartPoint() async {
+  Future<void> _promptAndListenForStartPoint({String intro = ''}) async {
     if (!_flowActive) return;
     _voiceFlowStep = _VoiceFlowStep.awaitingStartChoice;
+    final prefix = intro.isEmpty ? '' : '$intro ';
     await _speakGuidance(
-      'ما هي نقطة البداية؟ هل هي موقعك الحالي أم مكان آخر؟',
+      '${prefix}ما هي نقطة البداية؟ هل هي موقعك الحالي أم مكان آخر؟',
       force: true,
     );
     if (!_flowActive) return;
@@ -414,6 +442,9 @@ class _HomePageState extends State<HomePage> {
       pendingCapture.complete('');
     }
 
+    if (VoiceNavigationService.instance.isOnPage(VoiceNavigationPage.home)) {
+      await VoiceNavigationService.instance.stop();
+    }
     await VoiceFeedbackService.instance.stop();
     await SpeechRecognitionService.instance.cancelListening();
     if (mounted) setState(() => _isListening = false);
@@ -456,12 +487,6 @@ class _HomePageState extends State<HomePage> {
       case _VoiceFlowStep.awaitingModeChoice:
         await _promptAndListenForModeChoice();
         break;
-      case _VoiceFlowStep.awaitingStayOrNavigate:
-        await _promptAndListenForStayOrNavigate();
-        break;
-      case _VoiceFlowStep.awaitingNavigationTarget:
-        await _promptAndListenForNavigationTarget();
-        break;
       case _VoiceFlowStep.awaitingStartChoice:
         await _promptAndListenForStartPoint();
         break;
@@ -492,12 +517,6 @@ class _HomePageState extends State<HomePage> {
       case _VoiceFlowStep.awaitingModeChoice:
         await _onModeChoiceSpoken(clean);
         break;
-      case _VoiceFlowStep.awaitingStayOrNavigate:
-        await _onStayOrNavigateSpoken(clean);
-        break;
-      case _VoiceFlowStep.awaitingNavigationTarget:
-        await _onNavigationTargetSpoken(clean);
-        break;
       case _VoiceFlowStep.awaitingStartChoice:
         await _onStartChoiceSpoken(clean);
         break;
@@ -516,137 +535,21 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _onModeChoiceSpoken(String spoken) async {
-    final normalized = _normalizeArabic(spoken);
-    final wantsManual = normalized.contains('يدو');
-    final wantsVoice = normalized.contains('صوت');
-
-    if (wantsManual && !wantsVoice) {
+    if (_isNoReply(spoken)) {
       _voiceFlowStep = _VoiceFlowStep.idle;
       _voiceFailedAttempts = 0;
-      await _speakGuidance(
-        'تم اختيار الإدخال اليدوي. استخدم الأزرار على الشاشة، وإذا غيّرت رأيك اضغط على المايك.',
-        force: true,
-      );
+      await _speakGuidance('تم إيقاف التجربة الصوتية.', force: true);
       return;
     }
 
-    if (wantsVoice && !wantsManual) {
+    if (_isYesReply(spoken)) {
+      _voiceFlowStep = _VoiceFlowStep.idle;
       _voiceFailedAttempts = 0;
-      await _promptAndListenForStayOrNavigate();
+      await _startVoiceNavigationSession();
       return;
     }
 
     await _retryVoiceStep(_VoiceFlowStep.awaitingModeChoice);
-  }
-
-  Future<void> _onStayOrNavigateSpoken(String spoken) async {
-    final normalized = _normalizeArabic(spoken);
-    final wantsNavigate =
-        normalized.contains('انتق') || normalized.contains('اخري');
-    final wantsStay = normalized.contains('ابق') ||
-        normalized.contains('بقاء') ||
-        normalized.contains('اكمل') ||
-        normalized.contains('ابقى') ||
-        normalized.contains('ابقا') ||
-        normalized.contains('استمر');
-
-    if (wantsStay && !wantsNavigate) {
-      _voiceFailedAttempts = 0;
-      await _promptAndListenForStartPoint();
-      return;
-    }
-
-    if (wantsNavigate && !wantsStay) {
-      _voiceFailedAttempts = 0;
-      await _promptAndListenForNavigationTarget();
-      return;
-    }
-
-    await _retryVoiceStep(_VoiceFlowStep.awaitingStayOrNavigate);
-  }
-
-  _VoiceTarget? _parseNavigationTarget(String normalized, bool signedIn) {
-    if (!signedIn &&
-        (normalized.contains('انشاء') ||
-            normalized.contains('انشئ') ||
-            normalized.contains('جديد'))) {
-      return _VoiceTarget.signup;
-    }
-    if (!signedIn && normalized.contains('دخول')) return _VoiceTarget.login;
-    if (signedIn && normalized.contains('خروج')) return _VoiceTarget.logout;
-    if (normalized.contains('مفضل')) return _VoiceTarget.favorites;
-    if (normalized.contains('ملف') ||
-        normalized.contains('شخصي') ||
-        normalized.contains('بروفايل')) {
-      return _VoiceTarget.profile;
-    }
-    return null;
-  }
-
-  String _targetName(_VoiceTarget target) {
-    switch (target) {
-      case _VoiceTarget.favorites:
-        return 'الأماكن المفضلة';
-      case _VoiceTarget.profile:
-        return 'الملف الشخصي';
-      case _VoiceTarget.login:
-        return 'تسجيل الدخول';
-      case _VoiceTarget.signup:
-        return 'إنشاء حساب';
-      case _VoiceTarget.logout:
-        return 'تسجيل الخروج';
-    }
-  }
-
-  Future<void> _onNavigationTargetSpoken(String spoken) async {
-    final normalized = _normalizeArabic(spoken);
-
-    if (normalized.contains('رئيس') || normalized.contains('خريط')) {
-      _voiceFailedAttempts = 0;
-      await _speakGuidance('أنت بالفعل في الصفحة الرئيسية.', force: true);
-      await _promptAndListenForStartPoint();
-      return;
-    }
-
-    final signedIn = FirebaseAuth.instance.currentUser != null;
-    final target = _parseNavigationTarget(normalized, signedIn);
-    if (target == null) {
-      await _retryVoiceStep(_VoiceFlowStep.awaitingNavigationTarget);
-      return;
-    }
-
-    _voiceFailedAttempts = 0;
-    await _navigateByVoice(target);
-  }
-
-  Future<void> _navigateByVoice(_VoiceTarget target) async {
-    await _speakGuidance('جاري فتح ${_targetName(target)}.', force: true);
-    if (!mounted) return;
-
-    // End this page's voice flow first: the next page starts its own session.
-    _voiceFlowStep = _VoiceFlowStep.idle;
-    _voiceFlowCancelled = true;
-    await SpeechRecognitionService.instance.cancelListening();
-    if (!mounted) return;
-
-    // Not awaited: the flow must finish now, not when the page is closed.
-    switch (target) {
-      case _VoiceTarget.favorites:
-        unawaited(_openFavoritesPage());
-        break;
-      case _VoiceTarget.profile:
-        unawaited(_openProfilePage());
-        break;
-      case _VoiceTarget.login:
-        unawaited(_openLoginPage());
-        break;
-      case _VoiceTarget.signup:
-        unawaited(_openSignupPage());
-        break;
-      case _VoiceTarget.logout:
-        _openLogoutDialog();
-        break;
-    }
   }
 
   Future<void> _onStartChoiceSpoken(String spoken) async {
@@ -1795,6 +1698,7 @@ class _HomePageState extends State<HomePage> {
   /// Mic button: starts the guided voice flow at the destination step.
   Future<void> _startVoiceDestinationSearch() async {
     if (!_homeIsCurrent ||
+        VoiceNavigationService.instance.isOnPage(VoiceNavigationPage.home) ||
         _isNavigating ||
         _isCalculatingRoute ||
         _isListening ||
@@ -1884,8 +1788,6 @@ class _HomePageState extends State<HomePage> {
 
       _showMessage('تمت إضافة الموقع إلى المفضلة');
     } catch (e) {
-
-   
       _showMessage('فشل حفظ الموقع في المفضلة', isError: true);
     }
   }
@@ -1993,6 +1895,9 @@ class _HomePageState extends State<HomePage> {
     _searchDebounce?.cancel();
     _positionSubscription?.cancel();
     _serviceStatusSub?.cancel();
+    if (VoiceNavigationService.instance.isOnPage(VoiceNavigationPage.home)) {
+      unawaited(VoiceNavigationService.instance.stop());
+    }
     unawaited(SpeechRecognitionService.instance.cancelListening());
     unawaited(VoiceFeedbackService.instance.stop());
     _startController.dispose();
@@ -2166,9 +2071,18 @@ class _HomePageState extends State<HomePage> {
                           tooltip: voiceBusy
                               ? 'إيقاف الاستماع'
                               : 'البحث الصوتي عن الوجهة',
-                          onPressed: voiceBusy
-                              ? _cancelVoiceFlow
-                              : _startVoiceDestinationSearch,
+                          onPressed: () {
+                            final navigationSessionActive = VoiceNavigationService
+                                .instance
+                                .isOnPage(VoiceNavigationPage.home);
+                            if (_isListening ||
+                                _isVoiceFlowRunning ||
+                                navigationSessionActive) {
+                              _cancelVoiceFlow();
+                            } else {
+                              _startVoiceDestinationSearch();
+                            }
+                          },
                           icon: Icon(_isListening ? Icons.mic : Icons.mic_none),
                           color: _isListening ? Colors.red : null,
                         ),
@@ -2259,30 +2173,10 @@ class _HomePageState extends State<HomePage> {
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
-                      onPressed: _saveFavoriteLocation,
-
-                      style: Theme.of(context).brightness == Brightness.dark
-                       ? OutlinedButton.styleFrom(
-                        backgroundColor: const Color(0xFF002850),
-                      side: const BorderSide(
-                      color: Color(0xFF002850),
-                      width: 1.5,
+                        onPressed: _saveFavoriteLocation,
+                        icon: const Icon(Icons.favorite),
+                        label: const Text('حفظ في المفضلة'),
                       ),
-                      )
-                        : null,
-
-                         icon: const Icon(Icons.favorite),
-
-                          label: Text(
-                          'حفظ في المفضلة',
-                           style: TextStyle(
-                           color: Theme.of(context).brightness == Brightness.dark
-                          ? const Color(0xFF4CAF50)
-                          : null,
-                           fontWeight: FontWeight.bold,
-                          ),
-                          ),
-                         ),
                     ),
                     const SizedBox(height: 8),
                     SizedBox(
