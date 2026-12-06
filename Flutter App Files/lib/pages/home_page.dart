@@ -1473,10 +1473,9 @@ class _HomePageState extends State<HomePage> {
 
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
-      unawaited(
-        _speakGuidance('يلزم تسجيل الدخول لبدء الرحلة.', force: true),
-      );
-      await _promptSignIn();
+      // Guests can navigate too. Nothing is written to the database, because
+      // saved trips belong to an account.
+      _beginNavigation();
       return;
     }
 
@@ -1501,23 +1500,7 @@ class _HomePageState extends State<HomePage> {
       });
 
       if (!mounted) return;
-
-      // Rebuild the turn list for EVERY trip: the "warned"/"done" flags of a
-      // previous trip on the same route must not carry over.
-      _turnSteps = _extractTurns(_routePoints);
-
-      setState(() {
-        _activeSessionId = session.id;
-        _isNavigating = true;
-        _isFinishingTrip = false;
-        _followUserCamera = true;
-      });
-      final firstSpoken = _turnSteps.isNotEmpty
-          ? 'بدأت الرحلة. التوجيه التالي: ${_turnSteps.first['spoken']}.'
-          : 'بدأت الرحلة. سر للأمام واتبع المسار.';
-      unawaited(_speakGuidance(firstSpoken));
-      _startLocationTracking();
-      _showMessage('بدأت الرحلة. انتبه للتوجيهات واتبع المسار المعروض.');
+      _beginNavigation(sessionId: session.id);
     } catch (error) {
       debugPrint('Failed to create navigation session: $error');
       if (mounted) {
@@ -1531,6 +1514,31 @@ class _HomePageState extends State<HomePage> {
         );
       }
     }
+  }
+
+  /// Starts the turn-by-turn navigation. [sessionId] is the saved trip of a
+  /// signed-in user; it is null for a guest, whose trip is not saved.
+  void _beginNavigation({String? sessionId}) {
+    // Rebuild the turn list for EVERY trip: the "warned"/"done" flags of a
+    // previous trip on the same route must not carry over.
+    _turnSteps = _extractTurns(_routePoints);
+
+    setState(() {
+      _activeSessionId = sessionId;
+      _isNavigating = true;
+      _isFinishingTrip = false;
+      _followUserCamera = true;
+    });
+    final firstSpoken = _turnSteps.isNotEmpty
+        ? 'بدأت الرحلة. التوجيه التالي: ${_turnSteps.first['spoken']}.'
+        : 'بدأت الرحلة. سر للأمام واتبع المسار.';
+    unawaited(_speakGuidance(firstSpoken));
+    _startLocationTracking();
+    _showMessage(
+      sessionId == null
+          ? 'بدأت الرحلة بدون حفظ. سجّل الدخول لتُحفظ رحلاتك.'
+          : 'بدأت الرحلة. انتبه للتوجيهات واتبع المسار المعروض.',
+    );
   }
 
   void _startLocationTracking() {
@@ -1652,19 +1660,17 @@ class _HomePageState extends State<HomePage> {
     setState(() => _isFinishingTrip = true);
 
     try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
+      // A guest trip has no saved session, so there is nothing to update.
       final sessionId = _activeSessionId;
-      if (uid == null || sessionId == null) {
-        throw StateError('Active navigation session was not found.');
+      if (sessionId != null) {
+        await FirebaseFirestore.instance
+            .collection('navigationSessions')
+            .doc(sessionId)
+            .update({
+          'endedAt': FieldValue.serverTimestamp(),
+          'status': cancelled ? 'cancelled' : 'completed',
+        });
       }
-
-      await FirebaseFirestore.instance
-          .collection('navigationSessions')
-          .doc(sessionId)
-          .update({
-        'endedAt': FieldValue.serverTimestamp(),
-        'status': cancelled ? 'cancelled' : 'completed',
-      });
 
       await _stopLocationTracking();
       if (!mounted) return;
