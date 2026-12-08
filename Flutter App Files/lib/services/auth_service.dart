@@ -233,10 +233,6 @@ Future<void> sendSignUpLink({
     await user.delete();
   }
 
-  Future<void> sendPasswordReset(String email) {
-    return _auth.sendPasswordResetEmail(email: email.trim());
-  }
-
   User? get currentUser => _auth.currentUser;
 
   Future<String?> getFullName() async {
